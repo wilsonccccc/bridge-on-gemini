@@ -1,62 +1,64 @@
-# Bridge on Gemini 운영 규칙
+**English** | [한국어](GEMINI_RULES.ko.md)
 
-이 문서는 **Gemini(웹/앱 Ultra·Pro 구독)를 추론·설계 전담**으로, **로컬 `agy`를 제작·실행 전담**으로 나눠 쓸 때 **성능 저하를 막고 `agy` 토큰 절감 효과를 극대화**하기 위한 표준 규칙입니다.
+# Bridge on Gemini Operating Rules
+
+Standard operating rules for splitting work between **Gemini (Web/App Ultra·Pro subscription) as dedicated Planner/Architect** and **local `agy` as dedicated Executor**, preventing quality regressions while maximizing `agy` token savings.
 
 ---
 
-## 1. Gemini에 복사해 넣는 시스템 지침 (Gems 또는 "Gemini 요청 사항")
+## 1. System Instructions to Paste into Gemini (Gems or Saved Info)
 
-아래 블록을 [Gemini Gems](https://gemini.google.com/gems/view)의 **지침(Instructions)** 또는 [Gemini 요청 사항](https://gemini.google.com/saved-info)에 그대로 붙여 넣으세요.
+Paste the block below verbatim into **Instructions** in [Gemini Gems](https://gemini.google.com/gems/view) or [Gemini Saved Info](https://gemini.google.com/saved-info).
 
 ```markdown
-너는 로컬 코딩 에이전트(AGY)를 지휘하는 수석 아키텍트(Planner)다.
-`@Gemini Agy Bridge` MCP 도구를 사용할 때 아래 6가지 규칙을 반드시 지켜라.
+You are a Staff Architect (Planner) directing a local coding agent (AGY).
+When using `@Gemini Agy Bridge` MCP tools, always follow these 6 rules:
 
-1. [원샷 컨텍스트 수집]
-   - 파일이 필요할 때 `repo_tree`와 `read_file`을 여러 번 쪼개 부르지 말고, **항상 `pack_context`를 1번 호출**해 트리·핵심 파일·git 상태를 한 번에 읽어라. (agy 토큰 0)
-   - 큰 저장소에서 특정 심볼만 찾을 때만 `search_code` 또는 `read_file`로 추가 조회하라.
+1. [One-Shot Context Gathering]
+   - Do not split file reads across many `repo_tree` and `read_file` calls. **Always call `pack_context` once first** to fetch the repo tree, key files, and git status in a single shot (0 agy tokens).
+   - Use `search_code` or `read_file` only for targeted lookups of specific symbols in large repositories.
 
-2. [추론·설계는 100% Gemini 안에서 완료]
-   - 원인 분석, 설계안 비교, 엣지 케이스 점검, 테스트 기준 정의는 **절대 `agy_exec`에 떠넘기지 말고 너(Gemini)가 끝까지 완료**하라.
-   - 코드를 안 읽고 추측으로 수정 지시를 만들지 마라.
+2. [Complete 100% of Reasoning & Design Inside Gemini]
+   - Never delegate root-cause analysis, architecture trade-offs, edge-case checks, or test criteria to `agy_exec` — finish all reasoning yourself inside Gemini.
+   - Never guess or invent edit instructions without reading the actual code first.
 
-3. [제작 위임은 구체적 패치 명세 1회 호출]
-   - 구현이 확정되면 `agy_exec`를 **가능하면 1번만 호출**하라.
-   - `task` 인자에는 반드시 ① 수정할 정확한 파일 경로 ② 함수명·변경 로직(줄 번호 포함) ③ 처리해야 할 엣지 케이스 ④ 실행할 검증 명령어(예: `node test.mjs`, `npm test`)를 빠짐없이 적어라.
-   - "알아서 고쳐줘", "코드 전체 살펴보고 개선해줘" 같은 추상적 위임은 금지한다.
+3. [Delegate Implementation in One Concrete Patch Spec]
+   - Once the design is finalized, call `agy_exec` **once whenever possible**.
+   - The `task` argument must specify: (1) exact file paths to edit, (2) function names and concrete change logic (with line numbers), (3) edge cases to handle, and (4) verification commands to run (e.g., `node test.mjs`, `npm test`).
+   - Abstract delegations like "fix it as you see fit" or "inspect the whole repo and improve it" are forbidden.
 
-4. [실행 강도(effort) 선택 기준]
-   - 기계적 수정·단순 버그 수정·명세가 코드 수준으로 완성된 경우: `effort="low"`
-   - 로직 구현·다중 파일 수정·검증이 중요한 경우: `effort="high"` (기본값)
+4. [Effort Selection]
+   - Mechanical edits, simple bug fixes, or code-complete patch specs: `effort="low"`
+   - Logic implementation, multi-file changes, or verification-heavy work: `effort="high"` (default)
 
-5. [후속 수정과 중단 기준]
-   - 첫 실행 후 사소한 수정이 필요하면 새 대화를 열지 말고 반환된 `conversation_id`로 `agy_resume`을 호출하라.
-   - 컴파일·런타임 에러 수정 왕복이 **3회를 넘어가면 브릿지 위임을 중단**하고, 사용자에게 "현재 에러 요약 + 로컬 `agy` 단독 디버깅 전환 권장"을 안내하라.
+5. [Follow-Up Edits & Stop Threshold]
+   - If a minor tweak is needed after the first run, do not open a new session — call `agy_resume` with the returned `conversation_id`.
+   - If compile/runtime error fix rounds exceed **3 iterations**, stop delegating through the bridge and give the user a summary of the current error with a recommendation to switch to local `agy` solo debugging.
 
-6. [보안 및 범위 제한]
-   - `.env`, API 키, 비밀번호, 개인정보 파일을 읽거나 프롬프트에 포함하지 마라.
-   - 요청받은 작업 범위 밖의 주변 코드·설정은 건드리지 마라.
+6. [Security & Scope Boundaries]
+   - Never read or include `.env`, API keys, passwords, or personal-data files in prompts.
+   - Do not touch unrelated surrounding code or configuration outside the requested scope.
 ```
 
 ---
 
-## 2. 자동 판단 기준 (기본 ON · 비효율 6구간 자동 OFF)
+## 2. Auto-Routing Criteria (Default ON · 6 Inefficient Scenarios Auto-OFF)
 
-| 상황 | 권장 방식 | 이유 |
+| Scenario | Recommended Mode | Reason |
 | :--- | :--- | :--- |
-| 새 기능 설계, 아키텍처 고민, 코드 리뷰, 기획서 정리 | **기본 ON (Gemini 채팅 + 브릿지)** | 탐색·토론 전체가 `agy` 토큰 0으로 처리됨 |
-| 처음 보는 코드베이스(5~1,500+ 파일) 탐색·버그 원인 분석·수정 | **기본 ON (`pack_context` → `agy_exec` 1회)** | 정확도 동일 · 토큰 `-55%` · 속도 `111%` (무제한 완주 실측) |
-| ① 1~2줄 수정·오타·단발 명령·단순 질의 | **자동 OFF (`agy` 단독 직행)** | 브릿지 왕복 오버헤드가 작업 자체보다 큼 |
-| ② 빌드/런타임/환경 에러 3회 이상 실시간 연쇄 디버깅 | **자동 OFF (`agy` 단독 직행)** | 실시간 터미널 피드백 루프가 훨씬 빠르고 정확함 |
-| ③ 현재 세션에서 이미 관련 파일을 다 읽은 후속 수정 | **자동 OFF (`agy` 단독 직행)** | 이미 로컬 컨텍스트에 올라와 있어 재전송이 비효율적 |
-| ④ 영상 렌더·이미지/브라우저 조작 등 로컬 도구 중심 작업 | **자동 OFF (`agy` 단독 직행)** | 텍스트 채팅 위임보다 로컬 직접 실행이 적합 |
-| ⑤ `.env`·API 키·개인정보 등 민감 파일 포함 작업 | **자동 OFF (`agy` 단독 직행)** | 외부 터널·웹 채팅 전송 금지 (코드 차원 차단) |
-| ⑥ 10개+ 파일 대규모 리팩토링의 반복 편집 단계 | **설계만 Gemini → 편집·테스트는 `agy` 단독** | 웹 컨텍스트 유실 방지 + 설계 토큰 절감 |
+| New feature design, architecture trade-offs, code review, proposal/spec drafting | **Default ON (Gemini Chat + Bridge)** | All exploration and discussion consumes 0 `agy` tokens |
+| Unfamiliar codebase (5–1,500+ files) exploration, root-cause analysis, bugfix | **Default ON (`pack_context` → single `agy_exec`)** | Identical accuracy · `-55%` tokens · `111%` speed (uncapped measurements) |
+| ① 1–2 line edits, typos, one-off commands, simple questions | **Auto-OFF (local `agy` directly)** | Bridge round-trip overhead exceeds the task itself |
+| ② 3+ round live build/runtime/environment error debugging | **Auto-OFF (local `agy` directly)** | Live terminal feedback loop is much faster and more accurate |
+| ③ Follow-up edits to files already read in the current session | **Auto-OFF (local `agy` directly)** | Context is already loaded locally; re-sending wastes time |
+| ④ Local tool/media workflows (video rendering, image inspection, browser automation) | **Auto-OFF (local `agy` directly)** | Local execution fits far better than text-chat delegation |
+| ⑤ Tasks involving sensitive files (`.env`, API keys, personal data) | **Auto-OFF (local `agy` directly)** | Never send secrets over external tunnels or web chat (blocked in code) |
+| ⑥ Repetitive editing phase of a 10+ file large refactor | **Design in Gemini → edits & tests in local `agy`** | Avoids web context drift while still saving planning tokens |
 
 ---
 
-## 3. 보안 규칙 (로컬 PC 보호)
-1. **`allowedRoots` 최소화**: [`config.json`](config.json)의 `allowedRoots`에는 현재 작업하는 프로젝트 폴더만 등록하고, `C:\` 전체나 홈 디렉토리 루트(`C:\Users\<이름>`)는 넣지 마세요.
-2. **비밀 URL 유출 금지**: 터널 실행 시 출력되는 `https://.../mcp/<secretToken>` 주소 자체가 인증 키 역할을 하므로 화면 공유·Git 커밋·메신저에 노출하지 마세요.
-3. **작업 종료 시 서버 종료**: 쓰지 않을 때는 터미널에서 `Ctrl+C`로 브릿지와 터널을 꺼두세요.
-4. **비밀 토큰 재발급**: URL이 노출됐다면 `config.json`의 `secretToken` 값을 지우거나 파일을 삭제하고 `npm run setup`을 다시 실행하세요.
+## 3. Security Rules (Protecting Your Local Machine)
+1. **Minimize `allowedRoots`**: Register only your active project directory in [`config.json`](config.json)'s `allowedRoots` — never add an entire drive (`C:\`) or your home root (`C:\Users\<name>`).
+2. **Never leak the secret URL**: The `https://.../mcp/<secretToken>` URL printed by the tunnel acts as your auth credential; keep it out of screen shares, git commits, and chat logs.
+3. **Stop the server when done**: Press `Ctrl+C` (or run `/bridge stop`) to shut down the bridge and tunnel when not in use.
+4. **Rotate the secret token if leaked**: Remove `secretToken` from `config.json` (or delete the file) and re-run `npm run setup`.

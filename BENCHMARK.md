@@ -1,103 +1,105 @@
+**English** | [한국어](BENCHMARK.ko.md)
+
 # Benchmark Report (`bridge-on-gemini`, formerly `gemini-agy-bridge`)
 
-본 리포트는 **실제 Chrome `gemini.google.com/app` (Google AI 구독 웹 채팅 · Planner)** + **로컬 Antigravity CLI (`agy`, Executor)** 분리 구조의 **정확도**, **Antigravity 토큰 절감률**, **실제 Chrome 추론 + AGY 제작 합산 총 소요시간(End-to-End)**을 검증한 실측 기록입니다.
+This report documents empirical measurements of **accuracy**, **Antigravity token savings**, and **total end-to-end wall time (real Chrome Gemini planning + local AGY execution)** for the split architecture combining **real Chrome `gemini.google.com/app` (Google AI subscription web chat · Planner)** with **local Antigravity CLI (`agy`, Executor)**.
 
-- **공정성 원칙**: 단독(`Antigravity만`)과 브릿지 실행기(`agy`) 모두 **동일 모델 · 동일 `--effort high`**를 사용했으며, 단독 실행은 `/bridge off`로 격리했고, 공식 `SWE-bench Lite`의 **숨겨진 `FAIL_TO_PASS` `pytest`**로 자동 채점했습니다.
-- **실제 Chrome 실연동**: 메인 20건 벤치마크는 시뮬레이션 없이 **실제 로그인된 Chrome의 `https://gemini.google.com/app`** (`via=chrome-native-autoconnect`)에 새 채팅으로 코드를 보내 받은 응답을 그대로 `agy`에 넘겼으며, **검색·패킹 + Chrome Gemini 추론 + AGY 제작 시간을 전부 합산**했습니다.
+- **Fairness criteria**: Both solo (`Antigravity Only`) and the bridge executor (`agy`) used the **exact same model and `--effort high`**. Solo runs were isolated with `/bridge off`, and every patch was graded automatically with the **hidden official `FAIL_TO_PASS` `pytest` suite** from `SWE-bench Lite`.
+- **Real Chrome execution**: For the main 20-task benchmark, there was zero simulation — packed code context was sent to **an actual logged-in Chrome tab at `https://gemini.google.com/app`** (`via=chrome-native-autoconnect`) in a new chat, and Gemini's raw response was passed to `agy`. Total time includes **search/packing + Chrome Gemini inference + local AGY execution**.
 
 ---
 
-## 핵심 요약 (기존 방식 `Antigravity만 = 100` 기준 · 양쪽 동일 `high`)
+## Executive Summary (Baseline: `Antigravity Only = 100` · Same `high` Effort on Both Sides)
 
-| 검증 단계 | 규모 및 측정 기준 | 정확도 (단독 / 브릿지) | AGY 출력 토큰 지수 (단독=100) | AGY 누적 컨텍스트 지수 (단독=100) | 총 소요시간 (추론+제작 합산) |
+| Benchmark Suite | Scope & Evaluation | Accuracy (Solo / Bridge) | AGY Output Token Index (Solo=100) | AGY Cumulative Context Index (Solo=100) | Total Wall Time (Planning + Execution) |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **메인: 실제 Chrome `gemini.google.com/app` · 공식 SWE-bench Lite 20건** | **3개 오픈소스 (83~1,610 `.py` 파일)** · Seaborn 3 + Flask 1 + SymPy 16 · 동일 `high` · 공식 `pytest` | **16/20 → 16/20 (`80.0%` 동일)** | **`100 → 43.1`** (**-56.9%**, 효율 **2.32×**) | **`100 → 31.9`** (**-68.1%**, 효율 **3.14×**) | 222분 53초 → **101분 13초 (-54.6%, 2.20× 빠름)**<br>*(타임아웃 제외 18건만: **-54.8%, 2.21×**)* |
-| **보조 1: 실전 코딩 5과제** | 1~3파일 · 47개 자동 테스트 (무제한 완주) | 47/47 → **47/47 (`100%` 동일)** | **`100 → 44.1`** (**-55.9%**, 최대 -69.2%) | **`100 → 79.7`** (-20.3%) | 13분 16초 → **12분 59초 (-2.1%)** |
-| **보조 2: 8파일 멀티폴더 커머스 (`low` 옵션 비교)** | 8파일 · 10개 자동 테스트 (무제한 완주) | 10/10 → **10/10 (`100%` 동일)** | `high` `100 → 76.5` (-23.5%)<br>`low` **`100 → 38.2`** (**-61.8%**) | — | `high` 284.1s → 315.2s<br>`low` **284.1s → 217.0s (-23.6%, 속도 `131`)** |
+| **Main: Real Chrome `gemini.google.com/app` · 20 Official SWE-bench Lite Tasks** | **3 OSS repos (83–1,610 `.py` files)** · Seaborn 3 + Flask 1 + SymPy 16 · same `high` · official `pytest` | **16/20 → 16/20 (`80.0%` identical)** | **`100 → 43.1`** (**-56.9%**, **2.32×** efficiency) | **`100 → 31.9`** (**-68.1%**, **3.14×** efficiency) | 222m 53s → **101m 13s (-54.6%, 2.20× faster)**<br>*(18 non-timeout pairs only: **-54.8%, 2.21×**)* |
+| **Aux 1: 5 Practical Coding Tasks** | 1–3 files · 47 automated tests (uncapped) | 47/47 → **47/47 (`100%` identical)** | **`100 → 44.1`** (**-55.9%**, up to -69.2%) | **`100 → 79.7`** (-20.3%) | 13m 16s → **12m 59s (-2.1%)** |
+| **Aux 2: 8-File Multi-Folder Commerce App (`low` Effort Comparison)** | 8 files · 10 automated tests (uncapped) | 10/10 → **10/10 (`100%` identical)** | `high` `100 → 76.5` (-23.5%)<br>`low` **`100 → 38.2`** (**-61.8%**) | — | `high` 284.1s → 315.2s<br>`low` **284.1s → 217.0s (-23.6%, speed `131`)** |
 
-> **메인 20건 실제 Chrome 실측 핵심 결론 (양쪽 동일 `high` · 공식 숨겨진 `pytest` 기준)**:
-> - **정확도 손실 0%**: `Antigravity만` **16/20 (80.0%)** vs **실제 Chrome `gemini.google.com/app` 브릿지 16/20 (80.0%)** 완전 동등 (`pallets__flask-5063`에서는 단독 실패를 브릿지가 해결).
-> - **같은 `agy` 한도로 2.3~3.1배 작업량**: 완주 JSON 토큰 18쌍 기준 `agy` 출력 토큰 **`674,362 → 290,896 (-56.9%, 효율 2.32×)`**, 누적 컨텍스트 **`3,832만 → 1,221만 (-68.1%, 효율 3.14×)`** 절감.
-> - **20건 중 20건 전부 더 빠름 (평균 2.20배)**: 실제 Chrome `gemini.google.com/app` 응답 시간(평균 **40.1초**, 평균 **2,309자**)까지 전부 합산해도 **총 시간이 222분 53초 → 101분 13초로 2시간 1분 40초(-54.6%) 단축**되었습니다. (단독 20분 가드 중단 2건을 제외한 18건만 비교해도 **`-54.8%`, 2.21배 빠름**)
-> - **연동 안정성 100%**: 20건 연속 호출에서 `chrome-native-autoconnect` **20/20 첫 시도 성공(오류 0건, 추가 클릭 0회)**.
+> **Key Takeaways from the Main 20-Task Real-Chrome Run (Same `high` Effort · Hidden Official `pytest`)**:
+> - **0% accuracy loss**: `Antigravity Only` **16/20 (80.0%)** vs. **Real Chrome `gemini.google.com/app` Bridge 16/20 (80.0%)** — exact parity (on `pallets__flask-5063`, the bridge solved a bug that solo failed).
+> - **2.3×–3.1× more work on the same `agy` quota**: Across the 18 completed JSON token pairs, `agy` output tokens dropped from **`674,362 → 290,896 (-56.9%, 2.32× efficiency)`**, and cumulative context dropped from **`38.32M → 12.21M (-68.1%, 3.14× efficiency)`**.
+> - **Faster on 20 out of 20 tasks (2.20× average speedup)**: Even including real Chrome `gemini.google.com/app` response time (avg **40.1s**, avg **2,309 chars**), **total wall time fell from 222m 53s to 101m 13s — saving 2h 1m 40s (-54.6%)**. (Excluding the 2 solo runs that hit the 20-minute guard, the remaining 18 pairs were still **`-54.8%`, 2.21× faster**.)
+> - **100% connection stability**: Across 20 consecutive calls, `chrome-native-autoconnect` succeeded **20/20 on the first try (0 errors, 0 extra clicks)**.
 
 ---
 
-## 메인 검증: 실제 Chrome `gemini.google.com/app` 공식 SWE-bench Lite 20건 (동일 `high`)
+## Main Evaluation: Real Chrome `gemini.google.com/app` on 20 Official SWE-bench Lite Bugs (Same `high`)
 
-사전 정답 검증(`base_commit`에서 실패, 공식 `gold patch`에서 통과)을 통과한 공식 `SWE-bench_Lite` 버그 **20건**(`mwaskom/seaborn` 3건 · `pallets/flask` 1건 · `sympy/sympy` 16건)을 대상으로 측정했습니다.
+Measured on **20** official `SWE-bench_Lite` tasks (`mwaskom/seaborn` ×3, `pallets/flask` ×1, `sympy/sympy` ×16) that passed pre-verification (failing on `base_commit` and passing with the official `gold patch`).
 
-### 저장소별 요약
+### Summary by Repository
 
-| 저장소 (파일 규모) | 건수 | 정확도 (단독 / 실제 Chrome 브릿지) | AGY 출력 토큰 변화 | AGY 누적 컨텍스트 변화 | 총 소요시간 변화 |
+| Repository (Scale) | Tasks | Accuracy (Solo / Real Chrome Bridge) | AGY Output Token Change | AGY Cumulative Context Change | Total Time Change |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **`mwaskom/seaborn`** (145~153 `.py`) | 3 | **3/3 · 3/3 (100%)** | -20.9% | -39.0% | **-46.4%** |
+| **`mwaskom/seaborn`** (145–153 `.py`) | 3 | **3/3 · 3/3 (100%)** | -20.9% | -39.0% | **-46.4%** |
 | **`pallets/flask`** (83 `.py`) | 1 | 0/1 · **1/1 (PASS)** | **-69.7%** | **-79.7%** | **-55.8%** |
-| **`sympy/sympy`** (1,610 `.py`) | 16 | 13/16 · 12/16 | **-62.2%** *(14쌍)* | **-75.8%** *(14쌍)* | **-56.5%** |
-| **전체 합계** | **20** | **16/20 · 16/20 (80.0% 동일)** | **-56.9%** *(18쌍)* | **-68.1%** *(18쌍)* | **-54.6% (2.20× 빠름)** |
+| **`sympy/sympy`** (1,610 `.py`) | 16 | 13/16 · 12/16 | **-62.2%** *(14 pairs)* | **-75.8%** *(14 pairs)* | **-56.5%** |
+| **Total** | **20** | **16/20 · 16/20 (80.0% identical)** | **-56.9%** *(18 pairs)* | **-68.1%** *(18 pairs)* | **-54.6% (2.20× faster)** |
 
-### 20건 전체 상세 실측표
+### Full 20-Task Results Table
 
-> 모든 브릿지 실행은 `via=chrome-native-autoconnect`(실제 Chrome `gemini.google.com/app`)로 수행되었습니다. `sympy__sympy-22840`과 `sympy__sympy-21627`은 단독 실행이 20분 런어웨이 가드(`1,200.1초`)에 걸려 JSON 토큰이 `0`으로 기록되었으므로, 출력·누적 토큰 합계는 **완주 JSON 18쌍**에서만 정직하게 집계했습니다.
+> Every bridge run used `via=chrome-native-autoconnect` (real Chrome `gemini.google.com/app`). On `sympy__sympy-22840` and `sympy__sympy-21627`, the solo run hit the 20-minute runaway guard (`1,200.1s`) and emitted `0` JSON tokens; therefore, output and cumulative token totals are aggregated honestly across the **18 completed JSON pairs** only.
 
-| # | 공식 SWE-bench Lite 버그 | 저장소 | `Antigravity만` (`high`) | `실제 Chrome 브릿지` (`high`, Chrome+제작 합산) | AGY 토큰 / 시간 변화 |
+| # | Official SWE-bench Lite Task | Repo | `Antigravity Only` (`high`) | `Real Chrome Bridge` (`high`, Chrome + Exec) | AGY Token / Time Change |
 | :-: | :--- | :---: | :--- | :--- | :--- |
-| 1 | `mwaskom__seaborn-3010` | seaborn | **PASS** · 641.0s · 출력 26,518 · 누적 1,611,383 | **PASS** · **153.3s** (Chrome 27.4s + 제작 122.5s) · 출력 **6,897** · 누적 **142,873** | 출력 **-74.0%** · 누적 **-91.1%** · 시간 **-76.1%** |
-| 2 | `mwaskom__seaborn-3407` | seaborn | **PASS** · 595.7s · 출력 17,356 · 누적 1,638,384 | **PASS** · **448.7s** (Chrome 60.5s + 제작 384.0s) · 출력 20,413 · 누적 **1,221,241** | 출력 +17.6% · 누적 **-25.5%** · 시간 **-24.7%** |
-| 3 | `mwaskom__seaborn-3190` | seaborn | **PASS** · 1,206.5s · 출력 57,647 · 누적 4,983,623 | **PASS** · **707.6s** (Chrome 28.7s + 제작 675.5s) · 출력 **52,977** · 누적 **3,656,209** | 출력 -8.1% · 누적 **-26.6%** · 시간 **-41.3%** |
-| 4 | `pallets__flask-5063` | flask | FAIL · 889.2s · 출력 79,320 · 누적 2,655,538 | **PASS** · **392.9s** (Chrome 34.5s + 제작 357.3s) · 출력 **24,067** · 누적 **539,117** | 출력 **-69.7%** · 누적 **-79.7%** · 시간 **-55.8%** |
-| 5 | `sympy__sympy-20590` | sympy | **PASS** · 170.7s · 출력 5,499 · 누적 518,831 | **PASS** · **114.2s** (Chrome 41.2s + 제작 71.1s) · 출력 **1,595** · 누적 **106,498** | 출력 **-71.0%** · 누적 **-79.5%** · 시간 **-33.1%** |
-| 6 | `sympy__sympy-21614` | sympy | **PASS** · 336.0s · 출력 13,949 · 누적 1,595,964 | **PASS** · **123.6s** (Chrome 35.4s + 제작 86.1s) · 출력 **2,985** · 누적 **172,765** | 출력 **-78.6%** · 누적 **-89.2%** · 시간 **-63.2%** |
-| 7 | `sympy__sympy-22714` | sympy | **PASS** · 570.9s · 출력 32,450 · 누적 2,274,049 | **PASS** · **237.3s** (Chrome 43.5s + 제작 191.7s) · 출력 **13,863** · 누적 **584,629** | 출력 **-57.3%** · 누적 **-74.3%** · 시간 **-58.4%** |
-| 8 | `sympy__sympy-23262` | sympy | **PASS** · 265.6s · 출력 7,990 · 누적 695,771 | **PASS** · **173.1s** (Chrome 40.6s + 제작 129.1s) · 출력 **5,653** · 누적 **283,045** | 출력 **-29.2%** · 누적 **-59.3%** · 시간 **-34.8%** |
-| 9 | `sympy__sympy-24066` | sympy | **PASS** · 806.0s · 출력 69,084 · 누적 2,826,861 | **PASS** · **254.6s** (Chrome 41.4s + 제작 211.2s) · 출력 **20,713** · 누적 **445,659** | 출력 **-70.0%** · 누적 **-84.2%** · 시간 **-68.4%** |
-| 10 | `sympy__sympy-24213` | sympy | **PASS** · 310.1s · 출력 11,500 · 누적 970,106 | **PASS** · **87.3s** (Chrome 34.2s + 제작 50.9s) · 출력 **1,296** · 누적 **79,334** | 출력 **-88.7%** · 누적 **-91.8%** · 시간 **-71.8%** |
-| 11 | `sympy__sympy-24909` | sympy | FAIL · 681.5s · 출력 48,791 · 누적 2,072,829 | FAIL · **293.1s** (Chrome 35.2s + 제작 255.7s) · 출력 **20,124** · 누적 **710,954** | 출력 **-58.8%** · 누적 **-65.7%** · 시간 **-57.0%** |
-| 12 | `sympy__sympy-24152` | sympy | **PASS** · 239.4s · 출력 14,009 · 누적 553,315 | **PASS** · **116.4s** (Chrome 43.9s + 제작 70.2s) · 출력 **1,910** · 누적 **111,738** | 출력 **-86.4%** · 누적 **-79.8%** · 시간 **-51.4%** |
-| 13 | `sympy__sympy-24102` | sympy | FAIL · 483.1s · 출력 26,168 · 누적 1,580,685 | FAIL · **242.9s** (Chrome 40.6s + 제작 200.1s) · 출력 **10,006** · 누적 **423,411** | 출력 **-61.8%** · 누적 **-73.2%** · 시간 **-49.7%** |
-| 14 | `sympy__sympy-23191` | sympy | **PASS** · 1,151.2s · 출력 96,426 · 누적 4,672,546 | FAIL · **504.2s** (Chrome 46.9s + 제작 455.0s) · 출력 **30,235** · 누적 **1,585,928** | 출력 **-68.6%** · 누적 **-66.1%** · 시간 **-56.2%** |
-| 15 | `sympy__sympy-23117` | sympy | **PASS** · 588.8s · 출력 32,551 · 누적 2,648,750 | **PASS** · **153.7s** (Chrome 31.5s + 제작 120.5s) · 출력 **8,385** · 누적 **269,213** | 출력 **-74.2%** · 누적 **-89.8%** · 시간 **-73.9%** |
-| 16 | `sympy__sympy-22840` | sympy | FAIL · 1,200.1s *(20분 가드 중단, 토큰 미기록)* | FAIL · **469.7s** (Chrome 47.9s + 제작 419.6s) · 출력 33,044 · 누적 1,381,191 | 토큰 집계 제외 · 시간 **-60.9%** |
-| 17 | `sympy__sympy-22005` | sympy | **PASS** · 757.2s · 출력 37,996 · 누적 1,688,222 | **PASS** · **366.3s** (Chrome 40.7s + 제작 323.2s) · 출력 **22,649** · 누적 **467,721** | 출력 **-40.4%** · 누적 **-72.3%** · 시간 **-51.6%** |
-| 18 | `sympy__sympy-21847` | sympy | **PASS** · 236.7s · 출력 18,363 · 누적 481,544 | **PASS** · **89.0s** (Chrome 33.6s + 제작 53.2s) · 출력 **2,874** · 누적 **114,678** | 출력 **-84.3%** · 누적 **-76.2%** · 시간 **-62.4%** |
-| 19 | `sympy__sympy-21627` | sympy | **PASS** · 1,200.1s *(20분 가드 직전 패치, 토큰 미기록)* | **PASS** · **645.1s** (Chrome 42.5s + 제작 599.9s) · 출력 38,595 · 누적 2,424,046 | 토큰 집계 제외 · 시간 **-46.2%** |
-| 20 | `sympy__sympy-21612` | sympy | **PASS** · 1,043.7s · 출력 78,745 · 누적 4,853,443 | **PASS** · **500.4s** (Chrome 50.8s + 제작 447.0s) · 출력 **44,254** · 누적 **1,294,565** | 출력 **-43.8%** · 누적 **-73.3%** · 시간 **-52.1%** |
-| — | **전체 합계 (20건 / 토큰 18쌍)** | **3개 저장소** | **16 / 20 (80.0%)** · 13,373.4s (222분 53초)<br>18쌍 출력 `674,362` · 누적 `38,321,844` | **16 / 20 (80.0% 동일)** · **6,073.4s (101분 13초)**<br>18쌍 출력 **`290,896`** · 누적 **`12,209,578`** | **출력 -56.9% (효율 2.32×)**<br>**누적 -68.1% (효율 3.14×)**<br>**시간 -54.6% (2.20× 빠름)** |
+| 1 | `mwaskom__seaborn-3010` | seaborn | **PASS** · 641.0s · out 26,518 · ctx 1,611,383 | **PASS** · **153.3s** (Chrome 27.4s + exec 122.5s) · out **6,897** · ctx **142,873** | out **-74.0%** · ctx **-91.1%** · time **-76.1%** |
+| 2 | `mwaskom__seaborn-3407` | seaborn | **PASS** · 595.7s · out 17,356 · ctx 1,638,384 | **PASS** · **448.7s** (Chrome 60.5s + exec 384.0s) · out 20,413 · ctx **1,221,241** | out +17.6% · ctx **-25.5%** · time **-24.7%** |
+| 3 | `mwaskom__seaborn-3190` | seaborn | **PASS** · 1,206.5s · out 57,647 · ctx 4,983,623 | **PASS** · **707.6s** (Chrome 28.7s + exec 675.5s) · out **52,977** · ctx **3,656,209** | out -8.1% · ctx **-26.6%** · time **-41.3%** |
+| 4 | `pallets__flask-5063` | flask | FAIL · 889.2s · out 79,320 · ctx 2,655,538 | **PASS** · **392.9s** (Chrome 34.5s + exec 357.3s) · out **24,067** · ctx **539,117** | out **-69.7%** · ctx **-79.7%** · time **-55.8%** |
+| 5 | `sympy__sympy-20590` | sympy | **PASS** · 170.7s · out 5,499 · ctx 518,831 | **PASS** · **114.2s** (Chrome 41.2s + exec 71.1s) · out **1,595** · ctx **106,498** | out **-71.0%** · ctx **-79.5%** · time **-33.1%** |
+| 6 | `sympy__sympy-21614` | sympy | **PASS** · 336.0s · out 13,949 · ctx 1,595,964 | **PASS** · **123.6s** (Chrome 35.4s + exec 86.1s) · out **2,985** · ctx **172,765** | out **-78.6%** · ctx **-89.2%** · time **-63.2%** |
+| 7 | `sympy__sympy-22714` | sympy | **PASS** · 570.9s · out 32,450 · ctx 2,274,049 | **PASS** · **237.3s** (Chrome 43.5s + exec 191.7s) · out **13,863** · ctx **584,629** | out **-57.3%** · ctx **-74.3%** · time **-58.4%** |
+| 8 | `sympy__sympy-23262` | sympy | **PASS** · 265.6s · out 7,990 · ctx 695,771 | **PASS** · **173.1s** (Chrome 40.6s + exec 129.1s) · out **5,653** · ctx **283,045** | out **-29.2%** · ctx **-59.3%** · time **-34.8%** |
+| 9 | `sympy__sympy-24066` | sympy | **PASS** · 806.0s · out 69,084 · ctx 2,826,861 | **PASS** · **254.6s** (Chrome 41.4s + exec 211.2s) · out **20,713** · ctx **445,659** | out **-70.0%** · ctx **-84.2%** · time **-68.4%** |
+| 10 | `sympy__sympy-24213` | sympy | **PASS** · 310.1s · out 11,500 · ctx 970,106 | **PASS** · **87.3s** (Chrome 34.2s + exec 50.9s) · out **1,296** · ctx **79,334** | out **-88.7%** · ctx **-91.8%** · time **-71.8%** |
+| 11 | `sympy__sympy-24909` | sympy | FAIL · 681.5s · out 48,791 · ctx 2,072,829 | FAIL · **293.1s** (Chrome 35.2s + exec 255.7s) · out **20,124** · ctx **710,954** | out **-58.8%** · ctx **-65.7%** · time **-57.0%** |
+| 12 | `sympy__sympy-24152` | sympy | **PASS** · 239.4s · out 14,009 · ctx 553,315 | **PASS** · **116.4s** (Chrome 43.9s + exec 70.2s) · out **1,910** · ctx **111,738** | out **-86.4%** · ctx **-79.8%** · time **-51.4%** |
+| 13 | `sympy__sympy-24102` | sympy | FAIL · 483.1s · out 26,168 · ctx 1,580,685 | FAIL · **242.9s** (Chrome 40.6s + exec 200.1s) · out **10,006** · ctx **423,411** | out **-61.8%** · ctx **-73.2%** · time **-49.7%** |
+| 14 | `sympy__sympy-23191` | sympy | **PASS** · 1,151.2s · out 96,426 · ctx 4,672,546 | FAIL · **504.2s** (Chrome 46.9s + exec 455.0s) · out **30,235** · ctx **1,585,928** | out **-68.6%** · ctx **-66.1%** · time **-56.2%** |
+| 15 | `sympy__sympy-23117` | sympy | **PASS** · 588.8s · out 32,551 · ctx 2,648,750 | **PASS** · **153.7s** (Chrome 31.5s + exec 120.5s) · out **8,385** · ctx **269,213** | out **-74.2%** · ctx **-89.8%** · time **-73.9%** |
+| 16 | `sympy__sympy-22840` | sympy | FAIL · 1,200.1s *(20m guard abort, tokens not logged)* | FAIL · **469.7s** (Chrome 47.9s + exec 419.6s) · out 33,044 · ctx 1,381,191 | excluded from token sum · time **-60.9%** |
+| 17 | `sympy__sympy-22005` | sympy | **PASS** · 757.2s · out 37,996 · ctx 1,688,222 | **PASS** · **366.3s** (Chrome 40.7s + exec 323.2s) · out **22,649** · ctx **467,721** | out **-40.4%** · ctx **-72.3%** · time **-51.6%** |
+| 18 | `sympy__sympy-21847` | sympy | **PASS** · 236.7s · out 18,363 · ctx 481,544 | **PASS** · **89.0s** (Chrome 33.6s + exec 53.2s) · out **2,874** · ctx **114,678** | out **-84.3%** · ctx **-76.2%** · time **-62.4%** |
+| 19 | `sympy__sympy-21627` | sympy | **PASS** · 1,200.1s *(patched just before 20m guard, tokens not logged)* | **PASS** · **645.1s** (Chrome 42.5s + exec 599.9s) · out 38,595 · ctx 2,424,046 | excluded from token sum · time **-46.2%** |
+| 20 | `sympy__sympy-21612` | sympy | **PASS** · 1,043.7s · out 78,745 · ctx 4,853,443 | **PASS** · **500.4s** (Chrome 50.8s + exec 447.0s) · out **44,254** · ctx **1,294,565** | out **-43.8%** · ctx **-73.3%** · time **-52.1%** |
+| — | **Total (20 tasks / 18 token pairs)** | **3 repos** | **16 / 20 (80.0%)** · 13,373.4s (222m 53s)<br>18 pairs out `674,362` · ctx `38,321,844` | **16 / 20 (80.0% identical)** · **6,073.4s (101m 13s)**<br>18 pairs out **`290,896`** · ctx **`12,209,578`** | **out -56.9% (2.32× efficiency)**<br>**ctx -68.1% (3.14× efficiency)**<br>**time -54.6% (2.20× faster)** |
 
 ---
 
-## 보조 검증 1: 실전 코딩 5과제 (1~3파일 · 47개 자동 테스트, 동일 `high`)
+## Auxiliary Benchmark 1: 5 Practical Coding Tasks (1–3 Files · 47 Automated Tests, Same `high`)
 
-| 과제 (테스트 수) | 정확도 (단독 / 브릿지) | AGY 출력 토큰 (단독 → 브릿지) | AGY 누적 컨텍스트 (단독 → 브릿지) | 총 시간 (단독 → 추론+제작 합산) |
+| Task (Tests) | Accuracy (Solo / Bridge) | AGY Output Tokens (Solo → Bridge) | AGY Cumulative Context (Solo → Bridge) | Total Time (Solo → Plan + Exec) |
 | :--- | :---: | :---: | :---: | :---: |
-| 가격·쿠폰 버그 수정 (8) | 8/8 · 8/8 | 4,142 → 2,752 (**-33.6%**) | 100,115 → 78,555 (-21.5%) | 146.1s → 128.1s (38.9s + 89.2s) |
-| TTL-LRU 캐시 구현 (10) | 10/10 · 10/10 | 10,271 → 3,164 (**-69.2%**) | 172,291 → 71,115 (**-58.7%**) | 186.6s → 150.5s (67.7s + 82.8s) |
-| 3파일 로그 분석기 (9) | 9/9 · 9/9 | 4,790 → 2,938 (**-38.7%**) | 108,335 → 108,517 (+0.2%) | 176.9s → 129.5s (45.1s + 84.4s) |
-| 5필드 Cron 파서 (10) | 10/10 · 10/10 | 9,465 → 3,735 (**-60.5%**) | 99,371 → 129,784 (+30.6%) | 140.2s → 212.1s (68.4s + 143.7s) |
-| 2파일 상태 스토어 (10) | 10/10 · 10/10 | 7,633 → 3,438 (**-55.0%**) | 117,510 → 88,309 (-24.9%) | 146.0s → 159.0s (71.8s + 87.1s) |
-| **합계 (47개 테스트)** | **47/47 · 47/47 (100%)** | **36,301 → 16,027 (-55.9%)** | **597,622 → 476,280 (-20.3%)** | **795.8s → 779.2s (-2.1%)** |
+| Pricing & Coupon Bugfix (8) | 8/8 · 8/8 | 4,142 → 2,752 (**-33.6%**) | 100,115 → 78,555 (-21.5%) | 146.1s → 128.1s (38.9s + 89.2s) |
+| TTL-LRU Cache Implementation (10) | 10/10 · 10/10 | 10,271 → 3,164 (**-69.2%**) | 172,291 → 71,115 (**-58.7%**) | 186.6s → 150.5s (67.7s + 82.8s) |
+| 3-File Log Analyzer (9) | 9/9 · 9/9 | 4,790 → 2,938 (**-38.7%**) | 108,335 → 108,517 (+0.2%) | 176.9s → 129.5s (45.1s + 84.4s) |
+| 5-Field Cron Parser (10) | 10/10 · 10/10 | 9,465 → 3,735 (**-60.5%**) | 99,371 → 129,784 (+30.6%) | 140.2s → 212.1s (68.4s + 143.7s) |
+| 2-File State Store (10) | 10/10 · 10/10 | 7,633 → 3,438 (**-55.0%**) | 117,510 → 88,309 (-24.9%) | 146.0s → 159.0s (71.8s + 87.1s) |
+| **Total (47 tests)** | **47/47 · 47/47 (100%)** | **36,301 → 16,027 (-55.9%)** | **597,622 → 476,280 (-20.3%)** | **795.8s → 779.2s (-2.1%)** |
 
 ---
 
-## 보조 검증 2: 8파일 멀티폴더 커머스 + `effort="low"` 선택 옵션 비교 (무제한 완주)
+## Auxiliary Benchmark 2: 8-File Multi-Folder Commerce App + Optional `effort="low"` Comparison (Uncapped)
 
-| 조건 | 정확도 | AGY 출력 토큰 | 총 시간 (추론+제작 합산) |
+| Configuration | Accuracy | AGY Output Tokens | Total Time (Plan + Exec) |
 | :--- | :---: | :---: | :---: |
-| **`Antigravity만` (`high`, 무제한 완주)** | **10/10** | `8,568` (기준 `100`) | `284.1s` |
-| **`브릿지 연결` (`high`)** | **10/10** | `6,552` (**-23.5%**, 지수 `76.5`) | `315.2s` (160.7s + 154.5s) |
-| **`브릿지 연결` (`low`)** | **10/10** | **`3,277` (-61.8%, 지수 `38.2`)** | **`217.0s` (-23.6%, 속도 `131`)** |
+| **`Antigravity Only` (`high`, uncapped)** | **10/10** | `8,568` (index `100`) | `284.1s` |
+| **`Bridge Connected` (`high`)** | **10/10** | `6,552` (**-23.5%**, index `76.5`) | `315.2s` (160.7s + 154.5s) |
+| **`Bridge Connected` (`low`)** | **10/10** | **`3,277` (-61.8%, index `38.2`)** | **`217.0s` (-23.6%, speed `131`)** |
 
 ---
 
-## 한계 및 정직한 해석
-1. **표본 범위**: 공식 `SWE-bench Lite` 300건 중 Python 3.11 로컬 환경에서 사전 정답 검증(`base_commit` 실패 & `gold patch` 통과)을 통과한 **20건**(`Seaborn 3`, `Flask 1`, `SymPy 16`)을 실제 Chrome으로 전수 측정했습니다.
-2. **개별 편차**: `mwaskom__seaborn-3407`에서는 브릿지 출력 토큰이 `+17.6%` 증가했으나 누적 컨텍스트(`-25.5%`)와 시간(`-24.7%`)은 감소했고, `sympy__sympy-23191`은 단독만 통과한 반면 `pallets__flask-5063`은 브릿지만 통과해 전체 정확도는 `16/20`으로 동일했습니다.
-3. **권장 사용 경계**: 설계·원인 분석·리팩토링·다파일 탐색이 필요한 작업은 `high` 그대로 브릿지를 연결할 때 가장 큰 효과(토큰 `-57%~-68%`, 속도 `2.2×`)를 얻습니다. 반면 1~2줄 수정·3회 초과 실시간 디버깅·민감 파일 작업 등 **비효율 6구간**은 기본 설정에서 자동으로 로컬 `agy` 단독으로 직행합니다.
+## Limitations & Honest Interpretation
+1. **Sample scope**: Out of the 300 tasks in official `SWE-bench Lite`, we ran all **20** tasks (`Seaborn 3`, `Flask 1`, `SymPy 16`) that passed local Python 3.11 pre-verification (`base_commit` fails and official `gold patch` passes) through real Chrome.
+2. **Per-task variance**: On `mwaskom__seaborn-3407`, bridge output tokens increased by `+17.6%`, though cumulative context (`-25.5%`) and wall time (`-24.7%`) still decreased. `sympy__sympy-23191` passed solo only, while `pallets__flask-5063` passed via the bridge only, yielding identical `16/20` overall accuracy.
+3. **Recommended operating boundary**: Design, root-cause analysis, refactoring, and multi-file exploration gain the largest wins with the bridge enabled at `high` effort (tokens `-57%` to `-68%`, speed `2.2×`). Conversely, the **6 inefficient scenarios** (1–2 line edits, 3+ round live debugging, sensitive files, etc.) are automatically routed directly to local `agy` under the default configuration.
 
-## 재현 방법
+## How to Reproduce
 ```bash
-npm test                                  # 로컬 MCP 서버 & pack_context 자가 테스트
-node bench/run-real-chrome-20.mjs         # 실제 Chrome gemini.google.com/app 공식 SWE-bench Lite 20건 실측
-node bench/run-honest-e2e.mjs             # 5과제(47테스트) End-to-End 벤치마크
-node bench/run-expanded-experiments.mjs   # 8파일 멀티폴더 + low 강도 비교
+npm test                                  # Local MCP server & pack_context self-test
+node bench/run-real-chrome-20.mjs         # 20 official SWE-bench Lite tasks via real Chrome gemini.google.com/app
+node bench/run-honest-e2e.mjs             # 5 coding tasks (47 tests) end-to-end benchmark
+node bench/run-expanded-experiments.mjs   # 8-file multi-folder + low effort comparison
 ```
