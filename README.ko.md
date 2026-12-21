@@ -2,16 +2,33 @@
 
 # Bridge on Gemini (`bridge-on-gemini`)
 
-**로컬 코딩 에이전트(`agy`·Claude Code·Codex)가 이미 로그인된 Chrome의 Gemini(Ultra·Pro 구독)에게 탐색·설계·원인 분석을 맡기고, 로컬에서는 실제 코드 수정·실행만** 하게 해 에이전트 토큰을 크게 절약하는 MCP 브릿지입니다. 세 에이전트 모두 `/bridge <질문>` 한 줄로 씁니다(Codex는 `$bridge`).
+[![MCP](https://img.shields.io/badge/MCP-Compatible-111827)](https://modelcontextprotocol.io/)
+[![Agents](https://img.shields.io/badge/Works%20with-Claude%20Code%20%7C%20Codex%20%7C%20agy-2563EB)](#빠른-시작-agy--claude-code--codex-어디서든)
+[![SWE-bench Tokens](https://img.shields.io/badge/SWE--bench%20Tokens-56.9%25%20Saved-16A34A)](#성능-검증-및-오픈소스-벤치마크-실제-chrome-geminigooglecomapp--공식-swe-bench-lite-20건)
+[![SWE-bench Speed](https://img.shields.io/badge/Wall%20Time-2.20%C3%97%20Faster-0EA5E9)](#성능-검증-및-오픈소스-벤치마크-실제-chrome-geminigooglecomapp--공식-swe-bench-lite-20건)
+[![Node](https://img.shields.io/badge/Node.js-20%2B-339933)](https://nodejs.org/)
+
+**Claude Code · Codex · `agy` 토큰을 코드베이스 탐색에 태우지 마세요.**
+이미 로그인된 Chrome의 **Gemini(Google AI Pro·Ultra 구독)**에게 코드 탐색·설계·원인 분석을 맡기고, 로컬 코딩 에이전트는 실제 코드 수정과 검증만 수행하게 하는 MCP 브릿지입니다. 세 에이전트 모두 `/bridge <질문>` 한 줄로 씁니다(Codex는 `$bridge`).
 
 > 옛 이름은 `gemini-agy-bridge`(Gemini ↔ AGY Bridge)입니다.
+
+| 지표 *(공식 SWE-bench Lite 20건 · 실제 Chrome · 동일 `high`)* | 단독 (`agy`) | 브릿지 연결 | 변화 |
+| :--- | :---: | :---: | :---: |
+| **공식 `pytest` 정확도** | 16 / 20 (80.0%) | **16 / 20 (80.0%)** | **정확도 손실 0%** *(Flask 5063 브릿지 통과)* |
+| **에이전트 출력 토큰** *(18쌍)* | 674,362 | **290,896** | **`-56.9%`** (`2.32×` 효율) |
+| **누적 컨텍스트** *(18쌍)* | 38.32M | **12.21M** | **`-68.1%`** (`3.14×` 효율) |
+| **총 소요시간** *(Chrome 추론 + 로컬 실행)* | 222분 53초 | **101분 13초** | **`-54.6%`** (`2.20×` 빠름 · 20/20 전 건 단축) |
+
+<sub>실제 Chrome <code>gemini.google.com/app</code> × <code>agy</code> 기준 End-to-End 실측(<a href="BENCHMARK.ko.md">20건 전체 표 및 재현 스크립트</a>). 같은 MCP 서버·<code>/bridge</code> 스킬을 Claude Code·Codex·<code>agy</code> 모두에서 동일하게 사용합니다.</sub>
 
 ![Bridge on Gemini Preview](media/bridge-on-gemini-preview.png)
 
 > 📱 **릴스 / 쇼츠 세로 영상 (9:16 · 1080×1920 30fps · 36.4초 · 음성 포함)**: [`media/bridge-on-gemini-reels-v10.mp4`](media/bridge-on-gemini-reels-v10.mp4)
 
-- **탐색·설계(`pack_context`, `repo_tree`, `read_file`, `search_code`, `git_status_diff`)**: `agy` 토큰 **0** 소비
-- **제작·실행(`agy_exec`, `agy_resume`)**: 확정된 패치 명세만 로컬 `agy`에 단발 위임
+- **0토큰 탐색·설계 (`pack_context`, `repo_tree`, `read_file`, `search_code`, `git_status_diff`)**: 로컬 에이전트 토큰 **0** 소비로 레포 분석 (Claude Code · Codex · `agy` 공통)
+- **단발 제작·실행 (`agy_exec`, `agy_resume`)**: 선택 양방향 모드에서 확정된 패치 명세만 로컬 `agy`에 바로 위임
+- **Gemini 자체 모델·도구 연동**: 코딩 에이전트 안에서 **Deep Research**·**Canvas**·특정 Gemini 모델 직접 호출
 - **크로스 플랫폼**: Windows / macOS / Linux 자동 감지 (`agy` 경로 탐지 + `cloudflared` 자동 다운로드)
 
 ---

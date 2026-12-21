@@ -2,16 +2,33 @@
 
 # Bridge on Gemini (`bridge-on-gemini`)
 
-An MCP bridge that lets **local coding agents (`agy`, Claude Code, Codex) offload codebase exploration, architecture design, and root-cause analysis to Gemini (Google AI Ultra/Pro subscription) in your already-logged-in Chrome**, while keeping only the actual code edits and verification local — drastically cutting agent token usage. Works across all three agents with a single `/bridge <question>` command (`$bridge` in Codex).
+[![MCP](https://img.shields.io/badge/MCP-Compatible-111827)](https://modelcontextprotocol.io/)
+[![Agents](https://img.shields.io/badge/Works%20with-Claude%20Code%20%7C%20Codex%20%7C%20agy-2563EB)](#quick-start-agy--claude-code--codex)
+[![SWE-bench Tokens](https://img.shields.io/badge/SWE--bench%20Tokens-56.9%25%20Saved-16A34A)](#benchmarks--performance-verification-real-chrome-geminigooglecomapp--20-official-swe-bench-lite-tasks)
+[![SWE-bench Speed](https://img.shields.io/badge/Wall%20Time-2.20%C3%97%20Faster-0EA5E9)](#benchmarks--performance-verification-real-chrome-geminigooglecomapp--20-official-swe-bench-lite-tasks)
+[![Node](https://img.shields.io/badge/Node.js-20%2B-339933)](https://nodejs.org/)
+
+**Stop burning Claude Code, Codex, or `agy` quota on codebase exploration.**
+`bridge-on-gemini` is an MCP bridge that offloads repository exploration, architecture design, and root-cause analysis to **Gemini (Google AI Pro/Ultra subscription) in your already-logged-in Chrome**, while keeping only code edits and verification local. Use `/bridge <question>` in Claude Code & `agy` (`$bridge` in Codex).
 
 > Formerly `gemini-agy-bridge` (Gemini ↔ AGY Bridge).
+
+| Metric *(20 Official SWE-bench Lite Bugs · Real Chrome · Same `high` Effort)* | Solo (`agy`) | With Bridge | Impact |
+| :--- | :---: | :---: | :---: |
+| **Official `pytest` Accuracy** | 16 / 20 (80.0%) | **16 / 20 (80.0%)** | **0% accuracy loss** *(Flask 5063 fixed via bridge)* |
+| **Agent Output Tokens** *(18 pairs)* | 674,362 | **290,896** | **`-56.9%`** (`2.32×` efficiency) |
+| **Cumulative Context** *(18 pairs)* | 38.32M | **12.21M** | **`-68.1%`** (`3.14×` efficiency) |
+| **Total Wall Time** *(Chrome + local exec)* | 222m 53s | **101m 13s** | **`-54.6%`** (`2.20×` faster · 20/20 tasks) |
+
+<sub>Measured end-to-end with <code>agy</code> against real Chrome <code>gemini.google.com/app</code> (<a href="BENCHMARK.md">full 20-task table &amp; reproduction script</a>). The same MCP server &amp; <code>/bridge</code> skill work across Claude Code, Codex, and <code>agy</code>.</sub>
 
 ![Bridge on Gemini Preview](media/bridge-on-gemini-preview.png)
 
 > 📱 **Reels / Shorts vertical demo video (9:16 · 1080×1920 30fps · 36.4s · with voiceover)**: [`media/bridge-on-gemini-reels-v10.mp4`](media/bridge-on-gemini-reels-v10.mp4)
 
-- **Explore & design (`pack_context`, `repo_tree`, `read_file`, `search_code`, `git_status_diff`)**: **0** `agy` tokens consumed
-- **Build & verify (`agy_exec`, `agy_resume`)**: one-shot delegation of the finalized patch spec to local `agy`
+- **Zero-token exploration (`pack_context`, `repo_tree`, `read_file`, `search_code`, `git_status_diff`)**: **0** local agent tokens spent reading the repo; works with Claude Code, Codex, and `agy`
+- **One-shot local execution (`agy_exec`, `agy_resume`)**: optional bidirectional mode lets Gemini delegate finalized patch specs straight back to local `agy`
+- **Built-in Gemini models & tools**: call **Deep Research**, **Canvas**, or specific Gemini models right from your coding agent
 - **Cross-platform**: auto-detects Windows / macOS / Linux (`agy` binary discovery + automatic `cloudflared` download)
 
 ---
