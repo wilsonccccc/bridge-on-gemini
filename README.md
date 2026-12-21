@@ -7,6 +7,7 @@
 [![SWE-bench Tokens](https://img.shields.io/badge/SWE--bench%20Tokens-56.9%25%20Saved-16A34A)](#benchmarks--performance-verification-real-chrome-geminigooglecomapp--20-official-swe-bench-lite-tasks)
 [![SWE-bench Speed](https://img.shields.io/badge/Wall%20Time-2.20%C3%97%20Faster-0EA5E9)](#benchmarks--performance-verification-real-chrome-geminigooglecomapp--20-official-swe-bench-lite-tasks)
 [![Node](https://img.shields.io/badge/Node.js-20%2B-339933)](https://nodejs.org/)
+[![Glama MCP Server](https://glama.ai/mcp/servers/xodn-sell/bridge-on-gemini/badges/score.svg)](https://glama.ai/mcp/servers/xodn-sell/bridge-on-gemini)
 
 **Stop burning Claude Code, Codex, or `agy` quota on codebase exploration.**
 `bridge-on-gemini` is an MCP bridge that offloads repository exploration, architecture design, and root-cause analysis to **Gemini (Google AI Pro/Ultra subscription) in your already-logged-in Chrome**, while keeping only code edits and verification local. Use `/bridge <question>` in Claude Code & `agy` (`$bridge` in Codex).

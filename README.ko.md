@@ -7,6 +7,7 @@
 [![SWE-bench Tokens](https://img.shields.io/badge/SWE--bench%20Tokens-56.9%25%20Saved-16A34A)](#성능-검증-및-오픈소스-벤치마크-실제-chrome-geminigooglecomapp--공식-swe-bench-lite-20건)
 [![SWE-bench Speed](https://img.shields.io/badge/Wall%20Time-2.20%C3%97%20Faster-0EA5E9)](#성능-검증-및-오픈소스-벤치마크-실제-chrome-geminigooglecomapp--공식-swe-bench-lite-20건)
 [![Node](https://img.shields.io/badge/Node.js-20%2B-339933)](https://nodejs.org/)
+[![Glama MCP Server](https://glama.ai/mcp/servers/xodn-sell/bridge-on-gemini/badges/score.svg)](https://glama.ai/mcp/servers/xodn-sell/bridge-on-gemini)
 
 **Claude Code · Codex · `agy` 토큰을 코드베이스 탐색에 태우지 마세요.**
 이미 로그인된 Chrome의 **Gemini(Google AI Pro·Ultra 구독)**에게 코드 탐색·설계·원인 분석을 맡기고, 로컬 코딩 에이전트는 실제 코드 수정과 검증만 수행하게 하는 MCP 브릿지입니다. 세 에이전트 모두 `/bridge <질문>` 한 줄로 씁니다(Codex는 `$bridge`).
