@@ -5,10 +5,13 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { BRIDGE_ROOT, appendLog, loadConfig } from "./config.mjs";
 import { chromeAutoConnect } from "./chrome-autoconnect.mjs";
+import { geminiOptions } from "./gemini-options.mjs";
+import { ResearchJobs } from "./research-jobs.mjs";
 import { geminiQueue, registerBridgeTools } from "./tools.mjs";
 
 const config = loadConfig();
 const MCP_PATH = `/mcp/${config.secretToken}`;
+const researchJobs = new ResearchJobs();
 
 // Localhost-only relay queue for the Existing-Chrome Manifest V3 Extension
 let lastExtensionSeen = 0;
@@ -57,6 +60,15 @@ function readJsonBody(req) {
   });
 }
 
+/** Aborts when the caller hangs up before its answer: cancelled in the agent, window closed, timed out. */
+function callerGone(res) {
+  const gone = new AbortController();
+  res.on("close", () => {
+    if (!res.writableEnded) gone.abort(new Error("질문이 취소됐습니다."));
+  });
+  return gone.signal;
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
   if (!url.pathname.startsWith("/ext/poll")) {
@@ -101,6 +113,7 @@ const server = http.createServer(async (req, res) => {
       JSON.stringify({
         ok: true,
         service: "gemini-agy-bridge",
+        capabilities: { thinkingLevel: true, researchJobs: true, checkOnly: true },
         allowedRoots: config.allowedRoots,
         chromeAutoConnectAvailable: native.available,
         chromeNativeConnected: native.connected,
@@ -108,6 +121,7 @@ const server = http.createServer(async (req, res) => {
         chromeNativeLastError: native.lastError,
         chromeExtensionConnected: Date.now() - lastExtensionSeen < 35000,
         geminiQueueListening: geminiQueue.listening(),
+        geminiQueueReachable: Date.now() - geminiQueue.missedAt > 30 * 60000,
       })
     );
     return;
@@ -134,7 +148,10 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ ok: false, reason: "no_listener" }));
       return;
     }
-    const result = await geminiQueue.ask(session, body.prompt, Number(body.timeoutMs || 180000), Number(body.pickupMs) || undefined);
+    const result = await geminiQueue.ask(session, body.prompt, Number(body.timeoutMs || 180000), Number(body.pickupMs) || undefined, callerGone(res));
+    if (body.loopStarting === true && result.reason === "no_listener") geminiQueue.missedAt = Math.max(geminiQueue.missedAt, Date.now());
+    // Stopping ends that chat's loop; the session's next question starts it again.
+    if (result.pickedUp) chromeAutoConnect.stopSession(session).catch(() => {});
     res.writeHead(result.ok ? 200 : 504, { "Content-Type": "application/json" });
     res.end(JSON.stringify(result));
     return;
@@ -171,6 +188,24 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    const cancelResearch = url.pathname === "/chrome/research-cancel";
+    if ((cancelResearch || url.pathname === "/chrome/research-result") && req.method === "POST") {
+      if (origin) {
+        res.writeHead(403).end();
+        return;
+      }
+      const body = await readJsonBody(req).catch(() => null);
+      const waitMs = body?.waitMs ?? 0;
+      if (typeof body?.id !== "string" || !Number.isInteger(waitMs) || waitMs < 0 || waitMs > 20000) {
+        res.writeHead(400).end(JSON.stringify({ ok: false, error: "Invalid job ID or waitMs" }));
+        return;
+      }
+      const job = cancelResearch ? await researchJobs.cancel(body.id) : await researchJobs.get(body.id, waitMs);
+      res.writeHead(job ? 200 : 404, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      res.end(JSON.stringify(job ? { ok: true, job } : { ok: false, error: "작업을 찾지 못했습니다. 번호가 다르거나 결과가 만료됐거나 브릿지가 재시작됐습니다." }));
+      return;
+    }
+
     if (url.pathname === "/chrome/ask" && req.method === "POST") {
       let body;
       try { body = await readJsonBody(req); } catch {
@@ -178,22 +213,48 @@ const server = http.createServer(async (req, res) => {
         res.end(JSON.stringify({ ok: false, error: "Invalid JSON" }));
         return;
       }
-      if (!body?.prompt) {
+      if (body?.checkOnly !== true && (typeof body?.prompt !== "string" || !body.prompt.trim())) {
         res.writeHead(400, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok: false, error: "prompt is required" }));
         return;
       }
+      let options;
       try {
-        const result = await chromeAutoConnect.askGemini({
+        for (const field of ["deepResearch", "checkOnly", "background"]) {
+          if (body[field] != null && typeof body[field] !== "boolean") throw new Error("Expected boolean: " + field);
+        }
+        options = geminiOptions(body);
+        if (options.checkOnly && body.prompt) throw new Error("선택 확인에는 질문을 전달하지 마세요.");
+        if (body.sendOnly && (options.model || options.deepResearch || options.tool || options.checkOnly)) {
+          throw new Error("sendOnly is for the queue only.");
+        }
+      } catch (err) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+        return;
+      }
+      if (origin && (options.background || options.checkOnly || options.thinkingLevel)) {
+        res.writeHead(403).end();
+        return;
+      }
+      try {
+        const request = {
+          ...options,
           prompt: body.prompt,
-          newChat: body.newChat !== false,
-          timeoutMs: Number(body.timeoutMs || 180000),
+          newChat: options.deepResearch || options.checkOnly || body.newChat !== false,
+          timeoutMs: Math.min(45 * 60000, Math.max(1000, Number(body.timeoutMs) || (options.deepResearch ? 45 * 60000 : 180000))),
           sendOnly: body.sendOnly === true,
           sessionKey: typeof body.sessionKey === "string" && body.sessionKey ? body.sessionKey : null,
-          deepResearch: body.deepResearch === true,
-          model: typeof body.model === "string" && body.model.trim() ? body.model.trim() : null,
-          tool: typeof body.tool === "string" && body.tool.trim() ? body.tool.trim() : null,
-        });
+        };
+        if (options.background) {
+          const job = researchJobs.start(request.sessionKey, (onProgress, signal) => chromeAutoConnect.askGemini({ ...request, onProgress, signal }));
+          res.writeHead(202, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+          res.end(JSON.stringify({ ok: true, job }));
+          return;
+        }
+        // Deep Research goes on when its caller hangs up: an agent's own tool timeout must not throw away
+        // a long, quota-limited job. It is stopped by job ID only.
+        const result = await chromeAutoConnect.askGemini({ ...request, signal: options.deepResearch ? null : callerGone(res) });
         res.writeHead(result.ok ? 200 : 500, { "Content-Type": "application/json" });
         res.end(JSON.stringify(result));
       } catch (err) {
@@ -388,6 +449,11 @@ pollHealth();
         jobResolvers.set(id, { resolve, timer });
       });
 
+      // ponytail: only a question still waiting here is dropped; one already typed by the extension runs on.
+      callerGone(res).addEventListener("abort", () => {
+        const i = pendingJobs.findIndex((j) => j.id === id);
+        if (i !== -1) pendingJobs.splice(i, 1);
+      });
       pendingJobs.push({ id, prompt: body.prompt, newChat: body.newChat !== false, timeoutMs });
       dispatchNextJob();
 
@@ -422,6 +488,7 @@ pollHealth();
 
   // Exact match on secret MCP path (supports trailing slash too)
   if (url.pathname === MCP_PATH || url.pathname === `${MCP_PATH}/`) {
+    if (!isLocalDirectRequest(req)) geminiQueue.missedAt = 0; // Gemini's connector works: queue mode is worth trying
     if (req.method === "POST") {
       let body;
       try {
@@ -491,9 +558,9 @@ pollHealth();
 });
 
 server.listen(config.port, config.host, () => {
-  console.log(`[gemini-agy-bridge] listening on http://${config.host}:${config.port}`);
-  console.log(`[gemini-agy-bridge] local MCP endpoint: http://${config.host}:${config.port}${MCP_PATH}`);
-  console.log(`[gemini-agy-bridge] allowedRoots: ${config.allowedRoots.join(", ")}`);
+  console.log(`[bridge-on-gemini] listening on http://${config.host}:${config.port}`);
+  console.log(`[bridge-on-gemini] local MCP endpoint: http://${config.host}:${config.port}${MCP_PATH}`);
+  console.log(`[bridge-on-gemini] allowedRoots: ${config.allowedRoots.join(", ")}`);
   // Hold the one approved Chrome connection open and auto-reconnect when Chrome restarts.
   chromeAutoConnect.startKeepAlive();
   // Each agent session's Gemini tab closes after 10 quiet minutes (RAM); its chat reopens on the next question.

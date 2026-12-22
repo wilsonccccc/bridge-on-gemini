@@ -197,7 +197,7 @@ description: >-
   - 도구: \`ask_gemini_planner({ question, tool: "Deep Research" })\`. 모델: \`ask_gemini_planner({ question, model: "Neon" })\`. 둘을 같이 줘도 된다.
   - 이름은 Gemini 메뉴에 보이는 이름의 일부면 된다("딥리서치", "캔버스", "카본"도 통한다). 없는 이름이면 지금 고를 수 있는 목록이 오류로 돌아오니, 그 목록에서 골라 한 번만 다시 부른다.
   - \`tool\`을 주면 코드 컨텍스트 없이 질문만 보낸다. \`model\`만 주면 평소처럼 코드 컨텍스트를 묶어 그 모델에게 묻는다.
-  - Deep Research는 계획의 '연구 시작'까지 브릿지가 누르고, 보고서와 출처 링크가 올 때까지 5~30분 기다린다. 도구 호출 제한 시간이 짧은 에이전트(Codex 기본 5분)에서는 \`npm --prefix "${bridgeRoot}" run ask-gemini -- --deep-research --prompt "<질문>"\`을 백그라운드로 돌린다.
+  - Deep Research는 계획의 '연구 시작'까지 브릿지가 누르고, 작업 번호를 바로 돌려준다. \`get_gemini_research({ job_id, wait_seconds: 20 })\`로 진행 상황과 보고서·출처 링크를 받는다(5~30분). 사용자가 그만두라고 하면 \`cancel_gemini_research({ job_id })\`로 중단한다. 같은 조사를 다시 보내지 않는다(한도가 또 든다).
   - 이미지·동영상·음악은 글이 아니므로 결과가 있는 Gemini 채팅 주소를 돌려준다. 그 주소를 사용자에게 전한다.
   - 모델은 그 질문에만 쓰고 Gemini의 모델 선택은 원래대로 되돌려 놓는다. 답 끝에 "되돌리지 못했습니다"가 있으면 사용자에게 알린다.
   - 기존 Chrome 연결(원격 디버깅 '허용')에서만 된다. 대기열 모드와 확장 프로그램 방식은 메뉴를 누를 수 없다.

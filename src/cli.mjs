@@ -62,6 +62,8 @@ if (fs.existsSync(liveUrlFile)) fs.unlinkSync(liveUrlFile);
 const serverProc = spawn(process.execPath, [path.join(BRIDGE_ROOT, "src", "server.mjs")], {
   cwd: BRIDGE_ROOT,
   stdio: "inherit",
+  // A named tunnel keeps its address, so the connector saved in Gemini still works after a restart.
+  env: tunnelToken ? { ...process.env, BRIDGE_NAMED_TUNNEL: "1" } : process.env,
 });
 
 await new Promise((r) => setTimeout(r, 1200));

@@ -95,9 +95,11 @@ async function pageExecutePrompt(promptText, timeoutMs) {
     "button[aria-label*='Send']:not([disabled]):not([aria-disabled='true'])",
     "button[aria-label*='전송']:not([disabled]):not([aria-disabled='true'])",
   ];
+  // Input area only: sidebar buttons carry chat titles, which can contain "전송" or "중지".
+  const area = document.querySelector("input-area-v2") || document;
   let clicked = false;
   for (const sel of sendSelectors) {
-    const btn = document.querySelector(sel);
+    const btn = area.querySelector(sel);
     if (btn && btn.getBoundingClientRect().width > 0) {
       btn.click();
       clicked = true;
@@ -117,7 +119,7 @@ async function pageExecutePrompt(promptText, timeoutMs) {
     const nodes = getResponses();
     const latest = nodes.length > 0 ? nodes[nodes.length - 1] : null;
     const text = latest ? (latest.innerText || "").trim() : "";
-    const stopBtn = document.querySelector("button[aria-label*='중지'], button[aria-label*='Stop'], button.stop-button");
+    const stopBtn = area.querySelector("button[aria-label*='중지'], button[aria-label*='Stop'], button.stop-button");
     const isStreaming = Boolean(stopBtn && stopBtn.getBoundingClientRect().width > 0);
 
     if (nodes.length > beforeCount && text.length > 0) {

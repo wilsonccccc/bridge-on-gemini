@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "name": "Gemini AGY Bridge (Existing Chrome)",
+  "name": "Bridge on Gemini (Existing Chrome)",
   "version": "1.0.0",
   "description": "Connects your existing logged-in Chrome (gemini.google.com) directly to local Antigravity CLI (agy) — no second browser window or re-login required.",
   "permissions": ["tabs", "scripting", "alarms"],
@@ -12,7 +12,7 @@
     "service_worker": "background.js"
   },
   "action": {
-    "default_title": "Gemini AGY Bridge",
+    "default_title": "Bridge on Gemini",
     "default_popup": "popup.html"
   }
 }

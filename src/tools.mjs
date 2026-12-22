@@ -34,6 +34,9 @@ export const geminiQueue = {
   // question id -> session key, kept after answering so a late submit_answer still finds its lane.
   // ponytail: never pruned (a few bytes per question); prune by age if a server ever runs for months.
   sessionOf: new Map(),
+  // When a started loop last failed to come for its question (connector or tunnel off).
+  // Infinity: Gemini's connector has not called this relay yet. No loop is started: it would never come.
+  missedAt: process.env.BRIDGE_NAMED_TUNNEL === "1" ? 0 : Infinity,
 
   lane(session = "") {
     if (!this.lanes.has(session)) this.lanes.set(session, newLane());
@@ -46,7 +49,7 @@ export const geminiQueue = {
     return laneIsLive(this.lane(session));
   },
 
-  ask(session, prompt, timeoutMs, pickupMs = PICKUP_TIMEOUT_MS) {
+  ask(session, prompt, timeoutMs, pickupMs = PICKUP_TIMEOUT_MS, signal = null) {
     const lane = this.lane(session);
     const id = crypto.randomBytes(4).toString("hex");
     this.sessionOf.set(id, session);
@@ -61,6 +64,15 @@ export const geminiQueue = {
         clearTimeout(timer);
         resolve({ ok: true, response: answer });
       });
+      // Cancelled by the asker: take the question back, or say that Gemini already has it.
+      signal?.addEventListener("abort", () => {
+        if (!this.answers.delete(id)) return; // answered or timed out already
+        clearTimeout(timer);
+        const waiting = lane.jobs.some((j) => j.id === id);
+        lane.jobs = lane.jobs.filter((j) => j.id !== id);
+        lane.inFlight.delete(id);
+        resolve({ ok: false, reason: "cancelled", pickedUp: !waiting });
+      }, { once: true });
       const waiter = lane.waiters.shift();
       if (waiter) {
         lane.inFlight.add(id);
@@ -103,6 +115,7 @@ export const geminiQueue = {
 
   /** Hand a question back to its lane (the call that got it was aborted). */
   requeue(session, job) {
+    if (!this.answers.has(job.id)) return; // cancelled or timed out meanwhile
     const lane = this.lane(session);
     lane.inFlight.delete(job.id);
     lane.jobs.unshift(job);

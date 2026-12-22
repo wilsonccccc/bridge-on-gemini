@@ -11,6 +11,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
+import { geminiOptions, LEVEL_NAMES } from "./gemini-options.mjs";
+import { INPUT_AREA, modelMenu, STOP_BUTTON } from "./gemini-picker.mjs";
 
 const GEMINI_ORIGIN = "https://gemini.google.com/";
 const GEMINI_APP_URL = "https://gemini.google.com/app";
@@ -31,11 +34,6 @@ const approvalTimeout = (timeoutMs) => ({
 // ── Gemini's own models and tools (model picker / tools menu) ─────────────────────────────────────────
 // Selectors are test ids and tag names (2026-12 web UI), never localized labels. Entries are matched by
 // name against what the menu shows right now, so a renamed or new model/tool needs no code change.
-const MODEL_MENU = {
-  kind: "모델",
-  button: "[data-test-id='bard-mode-menu-button'], bard-mode-switcher button",
-  items: "[data-test-id='gem-mode-menu'] [role='menuitemradio']",
-};
 const TOOL_MENU = {
   kind: "도구",
   button: "simplified-input-menu button[aria-haspopup='menu']",
@@ -167,6 +165,8 @@ class NativeChromeAutoConnect {
     this.sessionTabs = new Map();
     // Tabs an ask is working in right now (a Deep Research wait can outlast the idle sweep).
     this.busyTabs = new Set();
+    // Session key -> its last ask: one chat answers one question at a time, the next one waits here.
+    this.chatTails = new Map();
   }
 
   isConnected() {
@@ -453,9 +453,10 @@ class NativeChromeAutoConnect {
     if (entry.targetId && targetInfos.some((t) => t.targetId === entry.targetId)) {
       return { targetId: entry.targetId, created: false };
     }
-    const res = await this.send("Target.createTarget", { url: (!fresh && entry.url) || GEMINI_APP_URL, background: true });
+    const chat = fresh ? null : entry.url;
+    const res = await this.send("Target.createTarget", { url: chat || GEMINI_APP_URL, background: true });
     entry.targetId = res.targetId;
-    return { targetId: res.targetId, created: true };
+    return { targetId: res.targetId, created: true, reopened: Boolean(chat) };
   }
 
   /**
@@ -521,6 +522,49 @@ class NativeChromeAutoConnect {
     return { label, previous };
   }
 
+  async _modelMenu(sessionId, action, label) {
+    const args = JSON.stringify({ action, label, levelNames: LEVEL_NAMES });
+    return this.evalInSession(sessionId, `(${modelMenu.toString()})(${args})`, true);
+  }
+
+  // A closed menu alone does not prove a selection. Read the checked values after every change.
+  async _modelProfile(sessionId, model, thinkingLevel, { verify = false, remember } = {}) {
+    const menu = (op, label) => this._modelMenu(sessionId, op, label);
+    try {
+      const before = await menu("read");
+      if (!before.models.length) throw new Error("Gemini 모델 목록을 읽지 못했습니다.");
+      if (!model) return before;
+      const names = before.models.map(item => item.label);
+      const chosen = before.models[pickMenuItem(model, names)];
+      if (!chosen || chosen.locked) {
+        throw new Error(`Gemini 모델 '${model}'을 선택할 수 없습니다. 가능한 모델: ${before.models.filter(m => !m.locked).map(m => m.label).join(" / ")}`);
+      }
+      if (!before.current) throw new Error("기존 모델을 확인할 수 없어 설정을 바꾸지 않았습니다.");
+      let state = before;
+      if (!verify && state.current !== chosen.label) {
+        remember?.(before);
+        await menu("close");
+        await menu("model", chosen.label);
+        state = await menu("read");
+      }
+      if (state.current !== chosen.label) throw new Error("요청한 모델 선택을 확인하지 못했습니다: " + chosen.label);
+      if (thinkingLevel && state.currentLevel !== thinkingLevel && !verify) {
+        if (!state.currentLevel || !state.levels.includes(thinkingLevel)) {
+          throw new Error(`사고 수준 '${thinkingLevel}'을 선택할 수 없습니다. 가능한 수준: ${state.levels.join(" / ") || "(확인 불가)"}`);
+        }
+        remember?.(before);
+        await menu("level", thinkingLevel);
+        state = await menu("read");
+      }
+      if (state.current !== chosen.label || (thinkingLevel && state.currentLevel !== thinkingLevel)) {
+        throw new Error(`Gemini에서 ${model} / ${thinkingLevel || "기본"} 선택을 확인하지 못했습니다. 전송하지 않았습니다.`);
+      }
+      return state;
+    } finally {
+      await menu("close");
+    }
+  }
+
   /** Close session tabs whose loop has been quiet for idleMs; remember each chat's address to reopen it. */
   async closeIdleSessionTabs(isLive, idleMs) {
     if (!this.isConnected() || this.sessionTabs.size === 0) return;
@@ -534,6 +578,52 @@ class NativeChromeAutoConnect {
         await this.send("Target.closeTarget", { targetId: entry.targetId }).catch(() => {});
         entry.targetId = null;
       }
+    }
+  }
+
+  /**
+   * Press Gemini's own stop button until nothing is being written (an answer stops in about 1s, 2026-12-22).
+   * A running Deep Research asks "cancel the research?" first: that is confirmed too.
+   * "stopped" | "idle" (nothing was being written) | "stuck" (the button is still there).
+   */
+  async stopAnswer(sessionId) {
+    let pressedAt = 0;
+    let confirmed = false;
+    let quiet = 0;
+    for (const end = Date.now() + 20000; Date.now() < end; await sleep(300)) {
+      const press = Date.now() - pressedAt > 2500;
+      // null: the chat is not drawn (just reloaded, tab closed), so a missing button proves nothing.
+      const seen = await this.evalInSession(
+        sessionId,
+        `(() => {
+          const yes = document.querySelector("stop-research-confirm-dialog [data-test-id='confirm-cancel-button']");
+          const stop = ${STOP_BUTTON};
+          if (yes) ${confirmed} || yes.click();
+          else if (${press}) stop?.click();
+          return yes ? "confirm" : stop ? "stop" : location.pathname === "/app" || document.querySelector("user-query, model-response") ? "quiet" : null;
+        })()`
+      ).catch(() => null);
+      if (seen === "confirm") confirmed = true;
+      else if (seen && confirmed) return "stopped"; // the page may show its stop button again after this
+      else if (seen === "stop") {
+        quiet = 0;
+        if (press) pressedAt = Date.now();
+      } else if (seen === "quiet" && ++quiet > 2) {
+        return pressedAt ? "stopped" : "idle";
+      }
+    }
+    return "stuck";
+  }
+
+  /** Queue mode: no ask is waiting in the page, so a cancelled question is stopped from outside. */
+  async stopSession(key) {
+    const targetId = this.sessionTabs.get(key)?.targetId;
+    if (!targetId || !this.isConnected()) return "idle";
+    const { sessionId } = await this.send("Target.attachToTarget", { targetId, flatten: true });
+    try {
+      return await this.stopAnswer(sessionId);
+    } finally {
+      await this.send("Target.detachFromTarget", { sessionId }).catch(() => {});
     }
   }
 
@@ -551,12 +641,22 @@ class NativeChromeAutoConnect {
    * The choice sticks with the unsent draft, so read the chip ('Deep Research 선택 해제') before clicking:
    * clicking the menu item again would turn it OFF.
    */
+  async _researchChip(sessionId, remove = false) {
+    return this.evalInSession(sessionId, `(() => {
+      const chip = [...document.querySelectorAll("button[aria-label]")].find(b => {
+        const a = b.getAttribute("aria-label");
+        return /Deep Research|딥 리서치/i.test(a) && /해제|deselect|remove/i.test(a) && b.getBoundingClientRect().width > 0;
+      });
+      if (chip && ${remove}) chip.click();
+      return Boolean(chip);
+    })()`);
+  }
+
   async setDeepResearch(sessionId, on) {
-    const chip = `[...document.querySelectorAll("button")].find((b) => { const a = b.getAttribute("aria-label") || ""; return a.includes("Deep Research") && /해제|deselect|remove/i.test(a) && b.getBoundingClientRect().width > 0; })`;
-    const isOn = async () => Boolean(await this.evalInSession(sessionId, `Boolean(${chip})`).catch(() => false));
+    const isOn = () => this._researchChip(sessionId);
     if ((await isOn()) === on) return;
     if (!on) {
-      await this.evalInSession(sessionId, `${chip}?.click()`);
+      await this._researchChip(sessionId, true);
       await sleep(600);
       return;
     }
@@ -565,10 +665,11 @@ class NativeChromeAutoConnect {
     const openTools = `(() => { const b = [...document.querySelectorAll("button")].find((x) => /업로드|upload/i.test(x.getAttribute("aria-label") || "") && !x.closest(".cdk-overlay-container") && x.getBoundingClientRect().width > 0); if (b) b.click(); return Boolean(b); })()`;
     for (let i = 0; i < 30 && !(await this.evalInSession(sessionId, openTools).catch(() => false)); i++) await sleep(500);
     await sleep(900);
-    if (!(await this.evalInSession(sessionId, menuItem(`(t) => t.includes("Deep")`)))) {
+    const researchItem = menuItem(`t => /Deep Research|딥 리서치/i.test(t)`);
+    if (!(await this.evalInSession(sessionId, researchItem))) {
       await this.evalInSession(sessionId, menuItem(`(t) => /도구 더보기|more tools/i.test(t)`));
       await sleep(900);
-      await this.evalInSession(sessionId, menuItem(`(t) => t.includes("Deep")`));
+      await this.evalInSession(sessionId, researchItem);
     }
     await sleep(1000);
     if (!(await isOn())) {
@@ -578,22 +679,35 @@ class NativeChromeAutoConnect {
   }
 
   /**
-   * After sending in Deep Research mode: press '연구 시작' on the plan card (Gemini may also start by itself),
+   * After sending in Deep Research mode: press '연구 시작' on the plan card (left alone, it starts itself
+   * after about 15s as long as the page is open, 2026-12-22),
    * then wait for the report. Seen on 2026-12-07: while researching a '대답 생성 중지' button is visible;
    * when done it disappears, the chat says "I've completed your research", and the report is the .markdown
    * inside <deep-research-immersive-panel> (its <thinking-panel> is the research log, not the report).
    * Used sources are links under <deep-research-source-lists> .used-sources.
    */
-  async waitDeepResearch(sessionId, t0, timeoutMs) {
+  async waitDeepResearch(sessionId, t0, timeoutMs, onProgress, signal) {
     const vis = `const vis = (e) => e.getBoundingClientRect().width > 0;`;
-    const running = `[...document.querySelectorAll("button[aria-label*='중지'], button[aria-label*='Stop']")].some(vis)`;
+    const running = `Boolean(${STOP_BUTTON})`;
+    // Waits, but not past a cancel.
+    const pause = async (ms) => {
+      await delay(ms, null, { signal: signal ?? undefined }).catch(() => {});
+      if (!signal?.aborted) return;
+      // Only the reloaded chat tells whether the research is off: the open page can show its stop button again.
+      for (let i = 0; i < 3; i++) {
+        if ((await this.stopAnswer(sessionId)) === "idle" && i > 0) signal.throwIfAborted();
+        await reload();
+      }
+      throw new Error("중지 버튼을 눌렀지만 조사가 멈춘 것을 확인하지 못했습니다. Gemini 채팅에서 확인해 주세요.");
+    };
     // The stop button is also visible while the PLAN is being written, so it does not count as started:
     // only a click on the plan card's primary button or the report panel does.
     const start = `(() => { ${vis}
       const ok = (x) => vis(x) && !x.disabled;
       if (document.querySelector("deep-research-immersive-panel")) return true; // already running or done: never press start twice
-      const b =[...document.querySelectorAll("deep-research-confirmation-widget button.mdc-button--unelevated")].filter(ok).pop()
-        || [...document.querySelectorAll("button")].find((x) => /연구 시작|Start research/i.test((x.getAttribute("aria-label") || "") + " " + (x.innerText || "")) && ok(x));
+      const b = [...document.querySelectorAll("deep-research-confirmation-widget button, model-response button")]
+        .find(x => ok(x) && x.getAttribute("aria-disabled") !== "true" &&
+          /연구 시작|조사 시작|Start research/i.test((x.getAttribute("aria-label") || "") + " " + (x.innerText || "")));
       if (b) { b.click(); return true; }
       return Boolean(document.querySelector("deep-research-immersive-panel"));
     })()`;
@@ -609,8 +723,9 @@ class NativeChromeAutoConnect {
     let started = false;
     const planStart = Date.now();
     let reloads = 0;
-    while (!started && Date.now() - planStart < 180000) {
-      await sleep(2000);
+    onProgress?.("planning", await url());
+    while (!started && Date.now() - planStart < 180000 && Date.now() - t0 < timeoutMs) {
+      await pause(2000);
       started = await this.evalInSession(sessionId, start).catch(() => false);
       if (!started && reloads < 2 && Date.now() - planStart > 60000 * (reloads + 1)) {
         reloads += 1;
@@ -619,6 +734,7 @@ class NativeChromeAutoConnect {
     }
     if (!started) return { ok: false, error: "Deep Research 계획 카드의 '연구 시작' 버튼을 3분 안에 찾지 못했어요.", url: await url(), elapsedMs: Date.now() - t0 };
     const startedAt = Date.now();
+    onProgress?.("researching", await url());
     const read = `(() => { ${vis}
       let p = document.querySelector("deep-research-immersive-panel");
       if (!p || !vis(p)) [...document.querySelectorAll("immersive-entry-chip")].filter(vis).pop()?.click();  // report panel closed → open it
@@ -634,10 +750,11 @@ class NativeChromeAutoConnect {
     let stable = 0;
     let quietSince = Date.now();
     while (Date.now() - t0 < timeoutMs) {
-      await sleep(5000);
-      s = (await this.evalInSession(sessionId, read).catch(() => null)) || s;
-      if (!s) continue;
-      if (!s.busy && s.text.length > 500 && s.text === last) {
+      await pause(5000);
+      const snapshot = await this.evalInSession(sessionId, read).catch(() => null);
+      if (!snapshot) { stable = 0; continue; }
+      s = snapshot;
+      if (!s.busy && s.text && (s.done || s.text.length > 500) && s.text === last) {
         stable += 1;
         if ((s.done && stable >= 2) || stable >= 18) break;
       } else {
@@ -650,35 +767,51 @@ class NativeChromeAutoConnect {
         }
       }
     }
-    const report = last + (s?.links?.length ? `\n\n[사용된 출처 ${s.links.length}]\n${s.links.slice(0, 80).join("\n")}` : "");
+    const links = [...new Set((s?.links || []).filter(link => /^https?:\/\//i.test(link)))].slice(0, 80);
+    const report = last + (links.length ? `\n\n[사용된 출처 ${links.length}]\n${links.join("\n")}` : "");
     if (!(stable >= 2 && s?.done) && stable < 18) {
       return { ok: false, error: "Deep Research 보고서를 기다리다 시간이 다 됐어요.", partial: report || undefined, url: await url(), elapsedMs: Date.now() - t0 };
     }
-    return { ok: true, response: report, url: await url(), source: "deep-research-immersive-panel", researchMs: Date.now() - startedAt, via: "chrome-native-autoconnect (deep research)", elapsedMs: Date.now() - t0 };
+    return { ok: true, response: report, links, url: await url(), source: "deep-research-immersive-panel", researchMs: Date.now() - startedAt, via: "chrome-native-autoconnect (deep research)", elapsedMs: Date.now() - t0 };
   }
 
   /**
    * model / tool: tick that entry in Gemini's model picker / tools menu first, by name (see pickMenuItem).
    *   Gemini remembers the last picked model for every later chat, so it is put back once the prompt is sent.
-   * model / tool / deepResearch asks ("direct") start their own chat even inside a session tab.
+   * model / tool / deepResearch asks ("direct") follow newChat even inside a session tab.
+   * signal: aborted = the question was cancelled. Not sent if there is still time, else Gemini is stopped.
    */
-  askGemini({ prompt, newChat = true, timeoutMs = 180000, sendOnly = false, sessionKey = null, deepResearch = false, model = null, tool = null }) {
-    const direct = Boolean(model || tool || deepResearch);
+  askGemini({ prompt, newChat = true, timeoutMs = 180000, sendOnly = false, sessionKey = null, onProgress, signal = null, ...options }) {
+    const { model, thinkingLevel, tool, deepResearch, checkOnly } = geminiOptions(options);
+    const direct = Boolean(model || tool || deepResearch || checkOnly);
+    if (checkOnly) {
+      sessionKey = "check-" + crypto.randomUUID();
+      newChat = true;
+    }
     let markSent;
     const sent = new Promise((r) => { markSent = r; });
     const run = async () => {
       const t0 = Date.now();
+      signal?.throwIfAborted();
+      onProgress?.("selecting");
       if (sessionKey && !direct) newChat = false;
-      const { targetId, created } = sessionKey
+      const { targetId, created, reopened } = sessionKey
         ? await this.findOrCreateSessionTarget(sessionKey, { fresh: direct && newChat })
         : await this.findOrCreateGeminiTarget({ activate: false });
       if (this.busyTabs.has(targetId)) {
         throw new Error("이 세션의 Gemini 탭이 아직 앞 질문(모델·도구·Deep Research)을 처리하고 있습니다. 끝난 뒤 다시 보내 주세요.");
       }
       this.busyTabs.add(targetId);
-      const picked = {}; // { model, tool, modelRestored }: the menu labels actually ticked
-      let previousModel = null; // set while the model picker still has to be put back
+      const picked = {};
+      let previous = null;
       let sessionId = null;
+      const restore = async () => {
+        if (!previous) return;
+        const state = previous;
+        previous = null;
+        picked.modelRestored = await this._modelProfile(sessionId, state.current, state.currentLevel)
+          .then(() => true, () => false);
+      };
 
       try {
         ({ sessionId } = await this.send("Target.attachToTarget", { targetId, flatten: true }));
@@ -720,10 +853,32 @@ class NativeChromeAutoConnect {
           );
         }
         await sleep(400);
-        if (model) {
-          const r = await this._pickFromMenu(sessionId, MODEL_MENU, model);
-          picked.model = r.label;
-          if (r.previous && r.previous !== r.label) previousModel = r.previous;
+        if (!page.href?.startsWith(GEMINI_ORIGIN)) throw new Error("Gemini 화면이 아닙니다. 요청을 중단합니다.");
+        if (reopened) {
+          // A reopened chat shows its input box about 3s before its earlier answers (measured 2026-12-22):
+          // sending in between would return an old answer as the new one. A deleted chat turns into /app.
+          const history = `location.pathname === "/app" ? -1 : document.querySelectorAll("model-response").length`;
+          let before = 0;
+          let now = 0;
+          for (let i = 0; i < 40 && !(now && now === before); i++) {
+            await sleep(500);
+            before = now;
+            now = await this.evalInSession(sessionId, history).catch(() => 0);
+          }
+          if (!now || now !== before) {
+            throw new Error("이 세션의 지난 Gemini 채팅을 불러오지 못해 질문을 보내지 않았습니다. 다시 시도하거나 new_chat으로 새 채팅을 시작해 주세요.");
+          }
+        }
+        if (model || checkOnly) {
+          const state = await this._modelProfile(sessionId, model, thinkingLevel, {
+            remember: initial => { previous ??= initial; },
+          });
+          picked.model = state.current;
+          if (state.currentLevel) picked.thinkingLevel = state.currentLevel;
+          if (checkOnly) {
+            picked.models = state.models.filter(m => !m.locked).map(m => m.label);
+            picked.levels = state.levels;
+          }
         }
         if (tool) {
           picked.tool = (await this._pickFromMenu(sessionId, TOOL_MENU, tool)).label; // tools are one at a time
@@ -738,7 +893,20 @@ class NativeChromeAutoConnect {
           await this.setDeepResearch(sessionId, deepResearch);
         }
 
+        // Some tools change model availability; check the final state before touching the editor.
+        if (model) {
+          const verified = await this._modelProfile(sessionId, model, thinkingLevel, { verify: true });
+          picked.model = verified.current;
+          if (verified.currentLevel) picked.thinkingLevel = verified.currentLevel;
+        }
+        if (deepResearch && !(await this._researchChip(sessionId))) throw new Error("Deep Research 선택이 해제되어 전송하지 않았습니다.");
+        if (checkOnly) {
+          if (deepResearch) await this.setDeepResearch(sessionId, false);
+          await restore();
+          return { ok: true, checked: true, ...picked };
+        }
         const beforeCount = await this.evalInSession(sessionId, `document.querySelectorAll("model-response").length`);
+        signal?.throwIfAborted();
 
         // Focus editor and clear any existing draft
         const focusAndClear = `(() => {
@@ -783,13 +951,14 @@ class NativeChromeAutoConnect {
             "button[aria-label*='전송']:not([disabled]):not([aria-disabled='true'])",
           ];
           for (const sel of selectors) {
-            const btn = document.querySelector(sel);
+            const btn = ${INPUT_AREA}.querySelector(sel);
             if (btn && btn.getBoundingClientRect().width > 0) { btn.click(); return true; }
           }
           return false;
         })()`;
         let clickedSend = false;
         for (let i = 0; i < 10 && !clickedSend; i++) {
+          signal?.throwIfAborted();
           clickedSend = await this.evalInSession(sessionId, clickSend);
           if (!clickedSend) await sleep(500);
         }
@@ -799,20 +968,20 @@ class NativeChromeAutoConnect {
           await this.send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...enter }, sessionId);
           await this.send("Input.dispatchKeyEvent", { type: "keyUp", ...enter }, sessionId);
         }
-        markSent();
         if (sendOnly) {
           return { ok: true, sent: true, via: "chrome-native-autoconnect", elapsedMs: Date.now() - t0 };
         }
-        if (previousModel) {
+        if (previous) {
           // Put the user's model back as soon as this prompt is on its way (its answer bubble exists).
           for (let i = 0; i < 20; i++) {
             if (await this.evalInSession(sessionId, `document.querySelectorAll("model-response").length > ${beforeCount}`).catch(() => false)) break;
             await sleep(500);
           }
-          picked.modelRestored = await this._pickFromMenu(sessionId, MODEL_MENU, previousModel).then(() => true, () => false);
-          previousModel = null;
+          await restore();
         }
-        if (deepResearch) return { ...(await this.waitDeepResearch(sessionId, t0, timeoutMs)), ...picked };
+        // Release the picker only after restoring it. Otherwise two sessions can restore each other's model.
+        markSent();
+        if (deepResearch) return { ...(await this.waitDeepResearch(sessionId, t0, timeoutMs, onProgress, signal)), ...picked };
 
         // Poll until Gemini finishes streaming and stabilizes
         const sentAt = Date.now();
@@ -822,6 +991,10 @@ class NativeChromeAutoConnect {
 
         while (Date.now() < deadline) {
           await sleep(1500);
+          if (signal?.aborted) {
+            console.log(`[chrome] ${new Date().toISOString()} question cancelled, Gemini: ${await this.stopAnswer(sessionId)}`);
+            signal.throwIfAborted();
+          }
           const state = await this.evalInSession(
             sessionId,
             `(() => {
@@ -833,13 +1006,13 @@ class NativeChromeAutoConnect {
                 body = [...last.querySelectorAll(".model-response-text, .markdown")].find((el) => !el.closest("model-thoughts"));
               }
               let text = body ? (body.innerText || "").trim() : "";
-              const stopBtn = document.querySelector("button.send-button.stop, button[aria-label*='중지'], button[aria-label*='Stop'], button.stop-button, button:has(mat-icon[fonticon='stop'])");
+              const stopBtn = ${STOP_BUTTON};
               const busyEl = last && [...last.querySelectorAll("mat-progress-spinner, .thinking-indicator, [aria-busy='true']")].find((el) => el.getBoundingClientRect().width > 0);
               const actionEl = last && [...last.querySelectorAll("message-actions button, button[aria-label*='복사'], button[aria-label*='Copy']")].find((el) => el.getBoundingClientRect().width > 0);
               const hasActions = Boolean(actionEl);
               // Image / video / music answers can carry no text at all: finished = the action row is there.
               if (!text && hasActions && last.querySelector("message-content img, message-content video, message-content audio")) text = "(글 없는 응답입니다. 이미지·영상·음악은 Gemini 채팅에서 확인하세요.)";
-              const isStreaming = Boolean((stopBtn && stopBtn.getBoundingClientRect().width > 0) || busyEl);
+              const isStreaming = Boolean(stopBtn || busyEl);
               const draft = (document.querySelector(${JSON.stringify(EDITOR_SELECTOR)})?.innerText || "").trim().length;
               return { count: all.length, text, isStreaming, hasActions, draft };
             })()`
@@ -878,19 +1051,39 @@ class NativeChromeAutoConnect {
           ...picked,
           ...(direct ? { url: await this.evalInSession(sessionId, "location.href").catch(() => undefined) } : {}),
         };
+      } catch (err) {
+        if (previous && deepResearch) await this.setDeepResearch(sessionId, false).catch(() => {});
+        await restore();
+        if (picked.modelRestored === false) throw new Error(err.message + " 기존 모델·사고 수준을 되돌리지 못했습니다.");
+        throw err;
       } finally {
-        // Failed before the prompt went out: the model picker still has to go back.
-        if (previousModel && sessionId) await this._pickFromMenu(sessionId, MODEL_MENU, previousModel).catch(() => {});
+        if (sessionKey && sessionId) {
+          // Keep the chat's address now: the user may close the tab before the idle sweep reads it.
+          const href = String(await this.evalInSession(sessionId, "location.href").catch(() => ""));
+          if (href.startsWith(`${GEMINI_APP_URL}/`)) this.sessionTabs.get(sessionKey).url = href;
+        }
         this.busyTabs.delete(targetId);
         if (sessionId) await this.send("Target.detachFromTarget", { sessionId }).catch(() => {});
+        // A plan card left open would start its research by itself: a cancelled research tab is closed too.
+        if (checkOnly ? created : deepResearch && signal?.aborted) {
+          await this.send("Target.closeTarget", { targetId }).catch(() => {});
+          this.sessionTabs.delete(sessionKey);
+        }
       }
     };
 
-    const next = this.askChain.then(run, run);
-    // Prompts are typed one at a time. An ask with its own tab and a long wait (model / tool / Deep
-    // Research: minutes) holds the line only until its prompt is sent, so other sessions keep working.
-    this.askChain = direct && sessionKey ? Promise.race([sent, next.catch(() => {})]) : next.catch(() => {});
-    return next;
+    const start = () => {
+      const next = this.askChain.then(run, run);
+      // Prompts are typed one at a time. An ask with its own tab holds the line only until its prompt is
+      // sent, so other sessions keep working while it waits for the answer.
+      this.askChain = sessionKey ? Promise.race([sent, next.catch(() => {})]) : next.catch(() => {});
+      return next;
+    };
+    // The same chat takes its questions in turn. A second Deep Research fails at once instead (busyTabs).
+    const tail = deepResearch ? null : this.chatTails.get(sessionKey);
+    const result = tail ? tail.then(start) : start();
+    if (sessionKey && !deepResearch && !checkOnly) this.chatTails.set(sessionKey, result.catch(() => {}));
+    return result;
   }
 }
 

@@ -14,7 +14,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { BRIDGE_ROOT, LOGS_DIR, loadConfig } from "./config.mjs";
-import { askGeminiWeb, newSessionKey } from "./ask-gemini.mjs";
+import { askGeminiWeb, getGeminiResearch, newSessionKey } from "./ask-gemini.mjs";
+import { geminiOptions } from "./gemini-options.mjs";
 import { openInExistingBrowser } from "./chrome-autoconnect.mjs";
 import { getUnifiedStatus } from "./status.mjs";
 
@@ -131,31 +132,34 @@ server.registerTool(
       question: z.string().min(3).describe("The design, code-review, or bug-diagnosis question for Gemini Planner."),
       workspace: z.string().optional().describe("Absolute path to the project folder to pack automatically."),
       files: z.array(z.string()).optional().describe("Optional specific file paths (relative to workspace or absolute) to focus on."),
-      new_chat: z.boolean().optional().describe("true = move this session to a brand-new Gemini chat (for an unrelated task). Default: keep this session's Gemini chat, so follow-ups keep their context."),
+      new_chat: z.boolean().optional().describe("true = move this session to a brand-new Gemini chat (for an unrelated task). Default: keep this session's Gemini chat, so follow-ups keep their context (Deep Research always starts its own chat)."),
       model: z.string().optional().describe("Gemini's own model for this one question, by (part of) the name shown in Gemini's model picker, e.g. \"Neon\", \"카본\", \"Hydrogen\", \"자동\". An unknown name fails with the list of models the picker offers now. The picker is put back afterwards. Chrome route only. Use only when the user names a model."),
       tool: z.string().optional().describe("Gemini's own tool for this one question, by (part of) the name shown in Gemini's tools menu, e.g. \"Deep Research\", \"Canvas\", \"Google 검색\", \"이미지\", \"동영상\", \"음악\", \"가이드 학습\". An unknown name fails with the list of tools the menu offers now. The question is sent alone (no code context). Image / video / music answers come back as the Gemini chat link. Chrome route only. Use only when the user names a tool. \"Deep Research\" here is the same as deep_research: true."),
-      deep_research: z.boolean().optional().describe("true = turn on Gemini's 'Deep Research' tool (web research report with sources; the plan is started automatically). Takes 5-30+ minutes, uses the user's Deep Research quota, Chrome route only. Use only when the user asks for deep research."),
+      thinking_level: z.string().trim().min(1).optional().describe("Explicit model required. low, medium or high (낮음/중간/높음). 'Neon High' as model is equivalent. Never downgrade an unavailable setting."),
+      deep_research: z.boolean().optional().describe("Use only on explicit request. Starts Gemini Deep Research with sources using the user's quota. No project files sent. Returns a job ID by default."),
+      background: z.boolean().optional().describe("Deep Research only. Default true: retrieve with get_gemini_research(job_id). False waits inline for long-timeout clients."),
     },
   },
-  async ({ question, workspace, files, new_chat, deep_research, model, tool }) => {
+  async ({ question, workspace, files, new_chat, deep_research, model, tool, thinking_level, background }, { signal }) => {
     try {
+      const options = geminiOptions({ deepResearch: deep_research, model, tool, thinkingLevel: thinking_level, background });
+      if (background == null) options.background = options.deepResearch;
       await ensureLocalRelayAndAutoOpen();
       if (new_chat === true) sessionKey = newSessionKey();
       const res = await askGeminiWeb({
         question,
         workspace: workspace || null,
         files: files || [],
-        newChat: new_chat !== false, // Chrome fallback path only
-        deepResearch: deep_research === true,
-        model: model?.trim() || null,
-        tool: tool?.trim() || null,
+        newChat: new_chat !== false, // only for the fallback routes that have no tab per session
+        ...options,
         session: sessionKey,
+        signal, // cancelled in the agent -> Gemini is stopped too
       });
       return {
         content: [
           {
             type: "text",
-            text: `${res.response}\n\n---\n[gemini-planner (${res.via}): packed ${res.contextChars} chars, replied in ${(res.elapsedMs / 1000).toFixed(1)}s]`,
+            text: res.job ? res.response : `${res.response}\n\n---\n[gemini-planner (${res.via}): packed ${res.contextChars} chars, replied in ${(res.elapsedMs / 1000).toFixed(1)}s]`,
           },
         ],
       };
@@ -165,10 +169,75 @@ server.registerTool(
         content: [
           {
             type: "text",
-            text: `ask_gemini_planner failed: ${err.message}\n\n[AUTO-FALLBACK] Do NOT retry ask_gemini_planner in a loop. Proceed directly with your own local tools for this task.`,
+            text: `ask_gemini_planner failed: ${err.message}\n\n` +
+              (model || tool || thinking_level || deep_research || background
+                ? "Tell the user what failed. Do not resubmit, switch models or simulate research."
+                : "[AUTO-FALLBACK] Do not retry in a loop. Continue with local tools."),
           },
         ],
       };
+    }
+  }
+);
+
+server.registerTool(
+  "check_gemini_options",
+  {
+    title: "Check Gemini model, thinking level and Deep Research",
+    description: "Check the picker in a temporary Gemini tab without submitting a question. Read the available models, verify requested settings, then restore the original selection.",
+    inputSchema: {
+      model: z.string().trim().min(1).optional(),
+      thinking_level: z.string().trim().min(1).optional(),
+      deep_research: z.boolean().optional(),
+    },
+  },
+  async ({ model, thinking_level, deep_research }) => {
+    try {
+      const options = geminiOptions({ model, thinkingLevel: thinking_level, deepResearch: deep_research, checkOnly: true });
+      await ensureLocalRelayAndAutoOpen();
+      const result = await askGeminiWeb(options);
+      return { isError: result.modelRestored === false, content: [{ type: "text", text: result.response }] };
+    } catch (err) {
+      return { isError: true, content: [{ type: "text", text: err.message }] };
+    }
+  }
+);
+
+server.registerTool(
+  "get_gemini_research",
+  {
+    title: "Check Deep Research progress or fetch the finished report",
+    description: "Look up an existing research job on the same relay. Does not send another prompt. If pending, keep the ID and wait before checking again.",
+    inputSchema: {
+      job_id: z.string().uuid(),
+      wait_seconds: z.number().int().min(0).max(20).optional().describe("Wait up to 20 seconds for completion. Default 0."),
+    },
+    annotations: { readOnlyHint: true },
+  },
+  async ({ job_id, wait_seconds }) => {
+    try {
+      const result = await getGeminiResearch(job_id, wait_seconds);
+      return { isError: !!result.failed, content: [{ type: "text", text: result.response }] };
+    } catch (err) {
+      return { isError: true, content: [{ type: "text", text: err.message }] };
+    }
+  }
+);
+
+server.registerTool(
+  "cancel_gemini_research",
+  {
+    title: "Stop a running Deep Research job",
+    description: "Stop a Deep Research job by its job ID: presses Gemini's own stop button, then checks on the reloaded chat that the research is off (about 10 seconds). Use only when the user asks to stop it; a stopped job returns no report.",
+    inputSchema: { job_id: z.string().uuid() },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
+  },
+  async ({ job_id }) => {
+    try {
+      const { job, failed, response } = await getGeminiResearch(job_id, 0, { cancel: true });
+      return { isError: !!failed, content: [{ type: "text", text: (job.stage === "completed" ? "이미 끝난 조사라 중단하지 않았습니다.\n\n" : "") + response }] };
+    } catch (err) {
+      return { isError: true, content: [{ type: "text", text: err.message }] };
     }
   }
 );

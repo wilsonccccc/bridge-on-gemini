@@ -16,7 +16,10 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { BRIDGE_ROOT, appendLog, isBridgeSecretFile, loadConfig, resolveAllowedPath } from "./config.mjs";
-import { pickMenuItem } from "./chrome-autoconnect.mjs";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import { geminiOptions } from "./gemini-options.mjs";
+import { INPUT_AREA, STOP_BUTTON } from "./gemini-picker.mjs";
 
 const CDP_PORT = Number(process.env.BRIDGE_CDP_PORT || 9222);
 const GEMINI_APP_URL = "https://gemini.google.com/app";
@@ -220,17 +223,22 @@ export const QUEUE_START_PROMPT = "@Gemini Agy Bridge 시작";
 // so tasks in different sessions run side by side. No key -> a fresh session for this one question.
 export const newSessionKey = () => `k${crypto.randomBytes(3).toString("hex")}`;
 
-async function tryGeminiQueue(cfg, fullPrompt, timeoutMs, session = newSessionKey()) {
+// Hanging up is how a cancelled question reaches the relay, which then stops Gemini.
+const until = (ms, signal) => AbortSignal.any([AbortSignal.timeout(ms), ...(signal ? [signal] : [])]);
+
+async function tryGeminiQueue(cfg, fullPrompt, timeoutMs, session = newSessionKey(), signal = null) {
   const base = `http://${cfg.host}:${cfg.port}`;
   const health = await fetch(`${base}/health`, { signal: AbortSignal.timeout(1500) }).then((r) => r.json()).catch(() => null);
   if (!health) return null;
   const startLoop = async () => {
-    if (!health.chromeNativeConnected) return false;
+    // geminiQueueReachable false: Gemini's connector never called this relay, or a loop started in the last
+    // 30 min never came. Go straight to Chrome.
+    if (!health.chromeNativeConnected || health.geminiQueueReachable === false) return false;
     const sent = await fetch(`${base}/chrome/ask`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ prompt: `${QUEUE_START_PROMPT} ${session}`, sessionKey: session, sendOnly: true, timeoutMs: 60000 }),
-      signal: AbortSignal.timeout(90000),
+      signal: until(90000, signal),
     }).then((r) => r.json()).catch(() => null);
     return Boolean(sent?.ok);
   };
@@ -240,7 +248,7 @@ async function tryGeminiQueue(cfg, fullPrompt, timeoutMs, session = newSessionKe
       headers: { "Content-Type": "application/json" },
       // A live loop picks a question up within one call (20s at most); a fresh one needs Chrome typing too.
       body: JSON.stringify({ prompt: fullPrompt, session, timeoutMs, loopStarting, pickupMs: loopStarting ? 60000 : 25000 }),
-      signal: AbortSignal.timeout(timeoutMs + 15000),
+      signal: until(timeoutMs + 15000, signal),
     })
       .then((r) => r.json())
       .catch(() => null);
@@ -253,23 +261,26 @@ async function tryGeminiQueue(cfg, fullPrompt, timeoutMs, session = newSessionKe
 }
 
 // fetch (undici) gives up after 5 min without response headers; Deep Research answers after 5–30+ min.
-function postJsonNoTimeout(url, body) {
+function postJsonNoTimeout(url, body, timeoutMs, signal) {
   return new Promise((resolve, reject) => {
-    const req = http.request(url, { method: "POST", headers: { "Content-Type": "application/json" } }, (res) => {
+    const req = http.request(url, { method: "POST", headers: { "Content-Type": "application/json" }, ...(signal && { signal }) }, (res) => {
       let text = "";
       res.setEncoding("utf8");
+      res.on("error", reject);
       res.on("data", (c) => (text += c));
       res.on("end", () => {
         try { resolve(JSON.parse(text)); } catch (err) { reject(err); }
       });
     });
     req.on("error", reject);
+    req.setTimeout(timeoutMs, () => req.destroy(new Error("브릿지 응답 시간 초과. 같은 조사를 자동으로 다시 시작하지 마세요.")));
     req.end(JSON.stringify(body));
   });
 }
 
-// direct: { deepResearch, model, tool, sessionKey } = use Gemini's own model / tool in that session's own tab
-async function tryNativeChromeAutoConnect(cfg, fullPrompt, newChat, timeoutMs, direct = null) {
+// direct: { deepResearch, model, tool ... } = use Gemini's own model / tool.
+// sessionKey: ask in that session's own tab, so follow-ups stay in its chat.
+async function tryNativeChromeAutoConnect(cfg, fullPrompt, newChat, timeoutMs, { direct = null, sessionKey, signal } = {}) {
   let health;
   try {
     const hr = await fetch(`http://${cfg.host}:${cfg.port}/health`, { signal: AbortSignal.timeout(1500) });
@@ -279,6 +290,11 @@ async function tryNativeChromeAutoConnect(cfg, fullPrompt, newChat, timeoutMs, d
     return null;
   }
   if (!health?.chromeNativeConnected && !health?.chromeAutoConnectAvailable) return null;
+  if ((direct?.thinkingLevel && !health.capabilities?.thinkingLevel) ||
+      (direct?.checkOnly && !health.capabilities?.checkOnly) ||
+      (direct?.background && !health.capabilities?.researchJobs)) {
+    throw new Error("실행 중인 브릿지가 요청한 기능을 지원하지 않습니다. 전송하지 않았습니다. 브릿지 서버를 최신 버전으로 다시 시작해 주세요.");
+  }
 
   if (!health.chromeNativeConnected) {
     // Connect first (Chrome's 1-click Allow dialog) so a stale DevToolsActivePort or a missed dialog
@@ -287,7 +303,7 @@ async function tryNativeChromeAutoConnect(cfg, fullPrompt, newChat, timeoutMs, d
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ timeoutMs: 60000 }),
-      signal: AbortSignal.timeout(65000),
+      signal: until(65000, signal),
     }).then((r) => r.json()).catch(() => null);
     if (!conn?.ok) {
       if (conn?.reason === "approval_timeout" && !health.chromeExtensionConnected) throw new Error(conn.error);
@@ -296,31 +312,23 @@ async function tryNativeChromeAutoConnect(cfg, fullPrompt, newChat, timeoutMs, d
   }
 
   if (direct) {
-    const { deepResearch, model, tool, sessionKey } = direct;
+    const { checkOnly, background, deepResearch, model, thinkingLevel, tool } = direct;
     const data = await postJsonNoTimeout(`http://${cfg.host}:${cfg.port}/chrome/ask`, {
-      prompt: fullPrompt, newChat: deepResearch ? true : newChat, timeoutMs, deepResearch, model, tool, sessionKey,
-    });
-    // A relay server started before this feature ignores model / tool and answers as a plain question.
-    if (data?.ok && ((model && !data.model) || (tool && !data.tool))) {
-      throw new Error("실행 중인 브릿지 서버가 이전 버전이라 Gemini 모델·도구를 고르지 않고 보냈습니다. 브릿지 서버를 다시 시작해 주세요 (/bridge stop 뒤 `npm run apply -- --no-open`).");
+      prompt: checkOnly ? undefined : fullPrompt, newChat, timeoutMs, sessionKey, ...direct,
+    }, background ? 15000 : timeoutMs + 120000, signal);
+    if (background && data?.job) return researchResponse(data.job);
+    if (data?.ok && ((model && !data.model) || (tool && !data.tool) ||
+        (thinkingLevel && data.thinkingLevel !== thinkingLevel) || (checkOnly && !data.checked))) {
+      throw new Error("모델·도구 적용을 확인하지 못했습니다. 중복 전송 전에 Gemini에서 확인해 주세요.");
     }
-    const used = [data?.model && `모델 ${data.model}`, data?.tool && `도구 ${data.tool}`].filter(Boolean).join(" · ");
-    const unrestored = data?.modelRestored === false ? "\n[주의] Gemini 모델 선택기를 원래 모델로 되돌리지 못했습니다. Gemini에서 모델을 직접 확인해 주세요." : "";
-    if (!data?.ok || !data?.response) {
-      throw new Error(`${data?.error || "Gemini did not answer."}${data?.url ? `\n[chat] ${data.url}` : ""}${data?.partial ? `\n[partial]\n${data.partial}` : ""}${unrestored}`);
-    }
-    const tail = deepResearch
-      ? `Deep Research ${Math.round((data.researchMs || 0) / 60000)}분 · ${data.url} · ${data.source}`
-      : `${used} · ${data.url}`;
-    return `${data.response}\n\n[${deepResearch && used ? `${used} · ` : ""}${tail}]${unrestored}`;
+    return directResponse(data, deepResearch);
   }
-
   const r = await fetch(`http://${cfg.host}:${cfg.port}/chrome/ask`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ prompt: fullPrompt, newChat, timeoutMs }),
+    body: JSON.stringify({ prompt: fullPrompt, newChat, timeoutMs, sessionKey }),
     // Allow up to 60s for 1-time native Chrome Allow dialog + prompt streaming
-    signal: AbortSignal.timeout(timeoutMs + 75000),
+    signal: until(timeoutMs + 75000, signal),
   });
   const data = await r.json();
   if (!data?.ok || !data?.response) {
@@ -329,7 +337,7 @@ async function tryNativeChromeAutoConnect(cfg, fullPrompt, newChat, timeoutMs, d
   return data.response;
 }
 
-async function tryExistingChromeExtension(cfg, fullPrompt, newChat, timeoutMs) {
+async function tryExistingChromeExtension(cfg, fullPrompt, newChat, timeoutMs, signal) {
   let health;
   try {
     const hr = await fetch(`http://${cfg.host}:${cfg.port}/health`, { signal: AbortSignal.timeout(1500) });
@@ -344,7 +352,7 @@ async function tryExistingChromeExtension(cfg, fullPrompt, newChat, timeoutMs) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ prompt: fullPrompt, newChat, timeoutMs }),
-    signal: AbortSignal.timeout(timeoutMs + 50000),
+    signal: until(timeoutMs + 50000, signal),
   });
   const data = await r.json();
   if (!data?.ok || !data?.response) {
@@ -404,27 +412,83 @@ class CdpClient {
   }
 }
 
-export async function askGeminiWeb({
-  question,
-  workspace = null,
-  files = [],
-  maxChars = 24000,
-  newChat = true,
-  deepResearch = false, // Gemini 'Deep Research' tool: Chrome route only, research plan auto-started, 5–30+ min
-  model = null, // Gemini's own model, by (part of) its name in the model picker, e.g. "Neon"
-  tool = null, // Gemini's own tool, by (part of) its name in the tools menu, e.g. "Canvas", "이미지"
-  timeoutMs = undefined, // default: 45 min Deep Research, 10 min other tools, 3 min otherwise
-  session = undefined, // queue session key (see newSessionKey); omitted -> a fresh Gemini chat for this question
-} = {}) {
-  if (!question || !question.trim()) throw new Error("question is required");
-  const t0 = Date.now();
-  // "딥리서치" / "deep research" as a tool name is the Deep Research switch (it has its own long wait).
-  if (tool && pickMenuItem(tool, ["Deep Research"]) === 0) {
-    deepResearch = true;
-    tool = null;
+function directResponse(data, deepResearch) {
+  const warning = data?.modelRestored === false
+    ? "\n[주의] 모델 또는 사고 수준을 되돌리지 못했습니다. Gemini에서 확인해 주세요." : "";
+  if (!data?.ok) {
+    throw new Error([data?.error || "Gemini did not answer.", data?.url, data?.partial, warning].filter(Boolean).join("\n"));
   }
-  timeoutMs ??= deepResearch ? 45 * 60000 : tool ? 10 * 60000 : 180000;
+  const parts = [data.model, data.thinkingLevel, data.tool, deepResearch && "Deep Research"].filter(Boolean);
+  const meta = {
+    ...(data.model && { model: data.model }),
+    ...(data.thinkingLevel && { thinkingLevel: data.thinkingLevel }),
+    ...(data.modelRestored != null && { modelRestored: data.modelRestored }),
+    ...(data.url && { url: data.url }),
+    ...(data.links && { sources: data.links }),
+  };
+  if (data.checked) {
+    const available = (data.models || []).join(" / ");
+    return { ...meta, checked: true, models: data.models, levels: data.levels,
+      response: ["선택 확인 완료 · 질문 전송 없음", parts.join(" · "), available && "모델: " + available,
+        data.levels?.length && "사고 수준: " + data.levels.join(" / ")].filter(Boolean).join("\n") + warning };
+  }
+  if (!data.response) throw new Error("Gemini returned an empty response." + warning);
+  if (data.researchMs) parts.push(Math.round(data.researchMs / 1000) + "초");
+  if (data.url) parts.push(data.url);
+  return { ...meta, response: data.response + (parts.length ? "\n\n[" + parts.join(" · ") + "]" : "") + warning };
+}
 
+function researchResponse({ id, stage, elapsedMs, url, result }) {
+  const job = { id, stage, elapsedMs, ...(url && { url }) };
+  if (result?.cancelled) {
+    return { job, response: ["Deep Research를 중단했습니다.", "작업 번호: " + id, url].filter(Boolean).join("\n") };
+  }
+  if (result) {
+    try {
+      return { job, ...directResponse(result, true) };
+    } catch (err) {
+      return { job, failed: true, response: err.message };
+    }
+  }
+  const labels = { queued: "대기 중", selecting: "설정 확인 중", planning: "조사 계획 작성 중", researching: "조사 중", cancelling: "중단하는 중" };
+  return { job, response: [
+    "Deep Research · " + (labels[stage] || stage) + " · " + Math.floor(elapsedMs / 1000) + "초",
+    "작업 번호: " + id, url, '조회: get_gemini_research({ job_id: "' + id + '", wait_seconds: 20 })',
+    "CLI: npm run ask-gemini -- --result " + id + " --wait 20",
+    'Stop: cancel_gemini_research({ job_id: "' + id + '" })',
+  ].filter(Boolean).join("\n") };
+}
+
+/** cancel: stop the job first (waits up to 20s for Gemini to stop), then report its state. */
+export async function getGeminiResearch(id, waitSeconds = 0, { cancel = false } = {}) {
+  if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)) throw new Error("잘못된 작업 번호입니다.");
+  if (!Number.isInteger(waitSeconds) || waitSeconds < 0 || waitSeconds > 20) throw new Error("--wait: 0~20초 사이의 정수를 지정해 주세요.");
+  const { host, port } = loadConfig();
+  const waitMs = waitSeconds * 1000;
+  const response = await fetch("http://" + host + ":" + port + (cancel ? "/chrome/research-cancel" : "/chrome/research-result"), {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id, waitMs }), signal: AbortSignal.timeout((cancel ? 20000 : waitMs) + 5000),
+  });
+  const data = await response.json();
+  if (cancel && data?.error === "Not found") {
+    throw new Error("실행 중인 브릿지가 조사 중단을 지원하지 않습니다. 브릿지 서버를 최신 버전으로 다시 시작해 주세요.");
+  }
+  if (!data?.ok || !data.job) throw new Error(data?.error || "작업 상태를 확인할 수 없습니다.");
+  return researchResponse(data.job);
+}
+
+export async function askGeminiWeb({
+  question = "", workspace = null, files = [], maxChars = 24000, newChat = true,
+  timeoutMs, session, signal, ...request
+} = {}) {
+  signal?.throwIfAborted();
+  const options = geminiOptions(request);
+  const { model, tool, thinkingLevel, deepResearch, background, checkOnly } = options;
+  if (checkOnly) {
+    if (question || workspace || files.length) throw new Error("선택 확인에는 질문이나 파일을 넣지 마세요.");
+  } else if (!question?.trim()) throw new Error("question is required");
+  const t0 = Date.now();
+  timeoutMs ??= deepResearch ? 45 * 60000 : tool ? 10 * 60000 : 180000;
   const cfg = loadConfig();
   if (workspace && cfg.allowedRoots && cfg.allowedRoots.length > 0) {
     resolveAllowedPath(cfg, workspace);
@@ -446,19 +510,25 @@ ${question.trim()}
 ${contextText}`
     : question.trim();
 
-  // Gemini's own model / tool / Deep Research live in the input box's menus, so only the native Chrome
-  // route can do it. Each agent session gets its own tab for these (key "<session>-x").
-  if (deepResearch || model || tool) {
-    const resp = await tryNativeChromeAutoConnect(cfg, fullPrompt, newChat, timeoutMs, { deepResearch, model, tool, sessionKey: `${session || "cli"}-x` });
-    if (!resp) throw new Error("Gemini 모델·도구·Deep Research는 Chrome 연결이 필요해요. `npm run status`로 chromeNativeConnected 를 확인해 주세요.");
+  // On the native Chrome route an agent session keeps one chat in its own tab ("<session>-c") for plain,
+  // model and tool questions; a new session key = a new chat. Deep Research always starts its own chat in a
+  // second tab ("<session>-x"), so questions go on while it runs for minutes.
+  // Gemini's own model / tool / Deep Research live in the input box's menus, so only this route can do it.
+  if (deepResearch || model || tool || checkOnly) {
+    const resp = await tryNativeChromeAutoConnect(cfg, fullPrompt, session ? deepResearch : newChat, timeoutMs, {
+      direct: options, signal,
+      sessionKey: checkOnly ? newSessionKey() + "-check" : (session || "cli") + (deepResearch ? "-x" : "-c"),
+    });
+    if (!resp) throw new Error("모델·도구 선택에는 Chrome 연결이 필요합니다. npm run status로 chromeNativeConnected를 확인해 주세요.");
     const elapsedMs = Date.now() - t0;
-    const via = `chrome-native-autoconnect (${[deepResearch && "deep research", model && `model ${model}`, tool && `tool ${tool}`].filter(Boolean).join(", ")})`;
-    appendLog("ask-gemini.jsonl", { via, workspace: workspace || null, contextChars: contextText.length, responseChars: resp.length, elapsedMs });
-    return { response: resp, contextChars: contextText.length, elapsedMs, via };
+    const via = "chrome-native-autoconnect (" + [checkOnly && "check", deepResearch && "deep research",
+      model && "model " + model, thinkingLevel, tool && "tool " + tool, background && "background"].filter(Boolean).join(", ") + ")";
+    if (!checkOnly) appendLog("ask-gemini.jsonl", { via, workspace: workspace || null, contextChars: contextText.length, responseChars: resp.response.length, elapsedMs });
+    return { ...resp, contextChars: contextText.length, elapsedMs, via };
   }
-
   // Priority 0: Gemini queue mode (user keeps a Gemini web/app chat looping on wait_for_question)
-  const queueResp = await tryGeminiQueue(cfg, fullPrompt, timeoutMs, session || undefined);
+  const queueResp = await tryGeminiQueue(cfg, fullPrompt, timeoutMs, session || undefined, signal);
+  signal?.throwIfAborted(); // a cancelled question must not move on to the next route
   if (queueResp) {
     const elapsedMs = Date.now() - t0;
     appendLog("ask-gemini.jsonl", {
@@ -472,7 +542,10 @@ ${contextText}`
   }
 
   // Priority 1: Native Chrome 144+ Auto-Connect via DevToolsActivePort (ZERO extension, ZERO new Chrome!)
-  const nativeResp = await tryNativeChromeAutoConnect(cfg, fullPrompt, newChat, timeoutMs);
+  const nativeResp = await tryNativeChromeAutoConnect(cfg, fullPrompt, newChat, timeoutMs, {
+    signal, sessionKey: session && session + "-c",
+  });
+  signal?.throwIfAborted();
   if (nativeResp) {
     const elapsedMs = Date.now() - t0;
     appendLog("ask-gemini.jsonl", {
@@ -486,7 +559,8 @@ ${contextText}`
   }
 
   // Priority 2: Existing logged-in Chrome via MV3 Extension (fallback for Chrome < 144)
-  const extResp = await tryExistingChromeExtension(cfg, fullPrompt, newChat, timeoutMs);
+  const extResp = await tryExistingChromeExtension(cfg, fullPrompt, newChat, timeoutMs, signal);
+  signal?.throwIfAborted();
   if (extResp) {
     const elapsedMs = Date.now() - t0;
     appendLog("ask-gemini.jsonl", {
@@ -567,6 +641,7 @@ ${contextText}`
     await new Promise((r) => setTimeout(r, 600));
 
     // Click Send button (exclude aria-disabled='true' too)
+    signal?.throwIfAborted();
     const clickedSend = await cdp.eval(`(() => {
       const selectors = [
         "button.send-button:not([disabled]):not([aria-disabled='true'])",
@@ -575,7 +650,7 @@ ${contextText}`
         "button[aria-label*='전송']:not([disabled]):not([aria-disabled='true'])",
       ];
       for (const sel of selectors) {
-        const btn = document.querySelector(sel);
+        const btn = ${INPUT_AREA}.querySelector(sel);
         if (btn && btn.getBoundingClientRect().width > 0) {
           btn.click();
           return sel;
@@ -596,12 +671,15 @@ ${contextText}`
 
     while (Date.now() < respDeadline) {
       await new Promise((r) => setTimeout(r, 800));
+      if (signal?.aborted) {
+        await cdp.eval(`${STOP_BUTTON}?.click()`).catch(() => {});
+        signal.throwIfAborted();
+      }
       const snap = await cdp.eval(`(() => {
         const nodes = [...document.querySelectorAll("model-response, message-content")];
         const latest = nodes.length > 0 ? nodes[nodes.length - 1] : null;
         const text = latest ? (latest.innerText || "").trim() : "";
-        const stopBtn = document.querySelector("button[aria-label*='중지'], button[aria-label*='Stop'], button.stop-button");
-        const isStreaming = Boolean(stopBtn && stopBtn.getBoundingClientRect().width > 0);
+        const isStreaming = Boolean(${STOP_BUTTON});
         return { count: nodes.length, text, isStreaming };
       })()`);
 
@@ -641,41 +719,51 @@ ${contextText}`
 }
 
 // Direct CLI execution
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"))) {
-  const args = process.argv.slice(2);
-  let workspace = null;
-  let prompt = "";
-  let newChat = true;
-  let asJson = false;
-  let deepResearch = false;
-  let model = null;
-  let tool = null;
-  const files = [];
-
-  for (let i = 0; i < args.length; i++) {
-    if ((args[i] === "--workspace" || args[i] === "-w") && args[i + 1]) workspace = args[++i];
-    else if ((args[i] === "--prompt" || args[i] === "-p") && args[i + 1]) prompt = args[++i];
-    else if (args[i] === "--prompt-file" && args[i + 1]) prompt = fs.readFileSync(args[++i], "utf8");
-    else if ((args[i] === "--file" || args[i] === "-f") && args[i + 1]) files.push(args[++i]);
-    else if (args[i] === "--reuse-chat") newChat = false;
-    else if (args[i] === "--deep-research") deepResearch = true;
-    else if (args[i] === "--model" && args[i + 1]) model = args[++i];
-    else if (args[i] === "--tool" && args[i + 1]) tool = args[++i];
-    else if (args[i] === "--json") asJson = true;
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    const { values: v } = parseArgs({ options: {
+      workspace: { type: "string", short: "w" }, file: { type: "string", short: "f", multiple: true },
+      prompt: { type: "string", short: "p" }, "prompt-file": { type: "string" },
+      "reuse-chat": { type: "boolean" }, json: { type: "boolean" }, help: { type: "boolean", short: "h" },
+      model: { type: "string" }, tool: { type: "string" }, "deep-research": { type: "boolean" },
+      thinking: { type: "string" }, "thinking-level": { type: "string" },
+      background: { type: "boolean" }, result: { type: "string" }, wait: { type: "string" }, check: { type: "boolean" },
+    } });
+    if (v.help) {
+      console.log([
+        'npm run ask-gemini -- --prompt "<question>" | --prompt-file <path> [--workspace <dir>] [--file <path>] [--reuse-chat] [--json]',
+        '  --model Neon --thinking low|medium|high   (or --model "Neon High")',
+        '  --tool <name> | --deep-research [--background]',
+        '  --result <job-id> [--wait 0..20] [--json]',
+        '  --check [--model "Neon High"] [--deep-research]   No prompt sent',
+      ].join("\n"));
+    } else {
+      let result;
+      if (v.result != null) {
+        if (Object.keys(v).some(k => !["result", "wait", "json"].includes(k))) {
+          throw new Error("--result에는 --wait과 --json만 함께 사용할 수 있습니다.");
+        }
+        result = await getGeminiResearch(v.result, Number(v.wait ?? 0));
+      } else {
+        if (v.wait != null) throw new Error("--wait은 --result와 함께 사용하세요.");
+        if (v.thinking != null && v["thinking-level"] != null) throw new Error("사고 수준을 한 번만 지정하세요.");
+        if (v.check && (v.prompt != null || v["prompt-file"] != null || v.workspace || v.file)) {
+          throw new Error("--check는 질문과 파일을 받지 않습니다.");
+        }
+        if (v.prompt != null && v["prompt-file"] != null) throw new Error("Use --prompt or --prompt-file, not both.");
+        if (!v.check && !v.prompt && !v["prompt-file"]) throw new Error("Use --prompt, --check, or --result. See --help.");
+        result = await askGeminiWeb({
+          question: v["prompt-file"] ? fs.readFileSync(v["prompt-file"], "utf8") : v.prompt,
+          workspace: v.workspace, files: v.file, newChat: !v["reuse-chat"],
+          deepResearch: v["deep-research"], model: v.model, tool: v.tool, thinkingLevel: v.thinking ?? v["thinking-level"],
+          checkOnly: v.check, background: v.background,
+        });
+      }
+      console.log(v.json ? JSON.stringify(result, null, 2) : result.response);
+      if (result.failed || result.modelRestored === false) process.exitCode = 1;
+    }
+  } catch (err) {
+    console.error("[ask-gemini] Error:", err.message);
+    process.exitCode = 1;
   }
-
-  if (!prompt) {
-    console.error('Usage: npm run ask-gemini -- --prompt "<question>" | --prompt-file <path> [--workspace <dir>] [--file <path>] [--reuse-chat] [--deep-research] [--model <name>] [--tool <name>] [--json]');
-    process.exit(1);
-  }
-
-  askGeminiWeb({ question: prompt, workspace, files, newChat, deepResearch, model, tool })
-    .then((res) => {
-      if (asJson) console.log(JSON.stringify(res, null, 2));
-      else console.log(res.response);
-    })
-    .catch((err) => {
-      console.error("[ask-gemini] Error:", err.message);
-      process.exit(1);
-    });
 }

@@ -14,7 +14,7 @@ What `npm run apply` automatically configures, for each agent that is installed:
    - agy: `~/.gemini/config/mcp_config.json`
    - Claude Code: `claude mcp add -s user gemini-planner ...`
    - Codex: a `[mcp_servers.gemini-planner]` block in `~/.codex/config.toml` (`tool_timeout_sec = 300`)
-   - Every new session gains **`ask_gemini_planner`** (packs local code context → asks Gemini in the user's EXISTING logged-in Chrome → returns Gemini's architecture/patch spec) and **`bridge_status`**.
+   - Every new session gains **`ask_gemini_planner`** (packs local code context → asks Gemini in the user's EXISTING logged-in Chrome → returns Gemini's architecture/patch spec), **`check_gemini_options`**, **`get_gemini_research`** / **`cancel_gemini_research`** (progress, report and stop for a Deep Research job) and **`bridge_status`**.
 2. Installs the global **`/bridge` skill**: agy `~/.gemini/config/skills/bridge` (default ON, 6 inefficient scenarios auto-OFF), Claude Code `~/.claude/skills/bridge` (runs only when the user types `/bridge`), Codex `~/.agents/skills/bridge` (`$bridge`). Does NOT overwrite the user's `~/.gemini/GEMINI.md`, `CLAUDE.md` or `AGENTS.md`.
 3. Tell the user to open a new session of their agent so the new MCP server and skill load.
 

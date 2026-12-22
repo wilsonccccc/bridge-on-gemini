@@ -8,6 +8,7 @@ import crypto from "node:crypto";
 import http from "node:http";
 import os from "node:os";
 import { chromeAutoConnect, pickMenuItem } from "./chrome-autoconnect.mjs";
+import { ResearchJobs } from "./research-jobs.mjs";
 
 // Gemini's model / tool names are matched against the live menu labels (2026-12 Korean UI labels below).
 {
@@ -71,6 +72,33 @@ import { chromeAutoConnect, pickMenuItem } from "./chrome-autoconnect.mjs";
   console.log("--- Allow dialog comes back after a dropped connection OK ---");
 }
 
+// Stopping a running Deep Research: stop button -> Gemini asks "cancel the research?" -> confirmed, each pressed once.
+{
+  const real = chromeAutoConnect.evalInSession;
+  const pressed = [];
+  let page = "stop";
+  chromeAutoConnect.evalInSession = async (_tab, script) => {
+    const now = page;
+    if (now === "stop" && script.includes("(true) stop?.click()")) { pressed.push("stop"); page = "confirm"; }
+    if (now === "confirm" && script.includes("false || yes.click()")) { pressed.push("yes"); page = "quiet"; }
+    return now;
+  };
+  try {
+    assert.equal(await chromeAutoConnect.stopAnswer("tab"), "stopped");
+    assert.deepEqual(pressed, ["stop", "yes"]);
+    assert.equal(await chromeAutoConnect.stopAnswer("tab"), "idle");
+  } finally {
+    chromeAutoConnect.evalInSession = real;
+  }
+  const jobs = new ResearchJobs();
+  const waitForStop = (_progress, signal) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+  const { id } = jobs.start("selftest", waitForStop);
+  await new Promise(setImmediate); // the job starts on the next tick
+  assert.equal((await jobs.cancel(id)).stage, "cancelled");
+  assert.notEqual(jobs.start("selftest", async () => ({ ok: true })).id, id); // the session is free again
+  console.log("--- stopping a Deep Research OK ---");
+}
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, "..");
 
@@ -99,12 +127,13 @@ if (!ready) {
   throw new Error("Server did not become ready on " + healthUrl);
 }
 
-async function rpc(method, params, id) {
+async function rpc(method, params, id, headers = {}) {
   const res = await fetch(endpoint, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
+      ...headers,
     },
     body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
   });
@@ -168,6 +197,12 @@ try {
   if (!submitText.startsWith("previous=delivered\nstatus=idle")) throw new Error("submit_answer result unexpected: " + submitText);
   console.log("--- queue round trip OK ---");
 
+  // Only Gemini's own connector (it comes through the tunnel) turns queue mode on, not a local client.
+  const reachable = async () => (await (await fetch(healthUrl)).json()).geminiQueueReachable;
+  if ((await reachable()) !== JSON.parse(health).geminiQueueReachable) throw new Error("a local client turned queue mode on");
+  await rpc("tools/list", {}, 8, { "cf-connecting-ip": "192.0.2.1" });
+  if (!(await reachable())) throw new Error("queue mode stays off although Gemini's connector called");
+
   // Sessions stay apart: a question for session t2 must not reach the Gemini chat serving t1.
   const waitT1 = rpc("tools/call", { name: "wait_for_question", arguments: { wait_seconds: 5, session: "selftest-t1" } }, 6);
   await new Promise((r) => setTimeout(r, 300));
@@ -181,6 +216,24 @@ try {
     throw new Error("queue sessions leaked: " + JSON.stringify({ askT2, t1Text }));
   }
   console.log("--- queue sessions isolated OK ---");
+  if (await reachable()) throw new Error("queue mode stays on although the started loop never came");
+
+  // Cancelled by the agent before Gemini took it: never handed out.
+  const cancel = new AbortController();
+  const gone = fetch(`http://${cfg.host}:${cfg.port}/queue/ask`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt: "cancelled", session: "selftest-t3", loopStarting: true, pickupMs: 5000, timeoutMs: 5000 }),
+    signal: cancel.signal,
+  }).catch(() => null);
+  await new Promise((r) => setTimeout(r, 300));
+  cancel.abort();
+  await gone;
+  await new Promise((r) => setTimeout(r, 300));
+  const t3Res = await rpc("tools/call", { name: "wait_for_question", arguments: { wait_seconds: 5, session: "selftest-t3" } }, 7);
+  const t3Text = JSON.parse(t3Res.text).result.content[0].text;
+  if (!t3Text.startsWith("status=idle")) throw new Error("a cancelled question was handed out: " + t3Text);
+  console.log("--- cancelled question dropped OK ---");
   console.log("\nSELF-TEST PASSED");
 } finally {
   proc.kill();
