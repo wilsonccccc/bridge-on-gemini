@@ -24,6 +24,6 @@
     "zod": "^3.25.0"
   },
   "devDependencies": {
-    "promptfoo": "^0.120.24"
+    "promptfoo": "^0.126.0"
   }
 }
